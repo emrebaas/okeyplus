@@ -330,3 +330,27 @@ test('Bot turn automatically draws, discards, and emits state change to human pl
     game.destroy();
   }
 });
+
+test('Level/XP progression and Leaderboard sorting work accurately', () => {
+  const u = db.createUser({
+    email: 'xpuser@example.com',
+    username: 'XpOyuncu',
+    passwordHash: 'hash123',
+  });
+  assert.equal(u.level, 1);
+  assert.equal(u.xp, 0);
+
+  const afterWin = db.recordMatchResult(u.id, true, 120);
+  assert.equal(afterWin.xp, 120);
+  assert.equal(afterWin.level, 2);
+  assert.equal(afterWin.rankTitle, 'Kalfa');
+
+  const afterMore = db.addXp(u.id, 400);
+  assert.equal(afterMore.xp, 520);
+  assert.equal(afterMore.level, 4);
+
+  const board = db.getLeaderboard(10);
+  assert.ok(board.length >= 1);
+  assert.equal(board[0].id, u.id);
+  assert.equal(board[0].rank, 1);
+});

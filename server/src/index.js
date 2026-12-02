@@ -5,7 +5,7 @@ const { Server } = require('socket.io');
 
 const db = require('./db');
 const { router: authRouter, authMiddleware, verifyTokenString } = require('./auth');
-const { RoomManager } = require('./rooms');
+const { RoomManager, KIRAATHANE_TREATS } = require('./rooms');
 
 const PORT = Number(process.env.PORT || 3001);
 
@@ -34,6 +34,14 @@ app.get('/api/stats', (_req, res) => {
     onlineCount: roomManager.getOnlineCount(),
     roomsCount: roomManager.rooms.size,
   });
+});
+
+app.get('/api/leaderboard', authMiddleware, (_req, res) => {
+  res.json({ leaderboard: db.getLeaderboard(50) });
+});
+
+app.get('/api/treats', (_req, res) => {
+  res.json({ treats: KIRAATHANE_TREATS });
 });
 
 app.get('/api/rooms', authMiddleware, (_req, res) => {
@@ -113,7 +121,7 @@ io.on('connection', (socket) => {
     try {
       const freshUser = db.findUserById(userId);
       const room = roomManager.createRoom(freshUser, data || {});
-      const joined = roomManager.joinRoom(userId, room.id, data?.password || null);
+      const joined = roomManager.joinRoom(userId, room.id, data?.password || null, data?.seat ?? null);
       if (typeof ack === 'function') {
         ack({ ok: true, room: roomManager.serializeRoom(joined.room), user: joined.user });
       }
@@ -122,9 +130,9 @@ io.on('connection', (socket) => {
     }
   });
 
-  socket.on('room:join', ({ roomId, password } = {}, ack) => {
+  socket.on('room:join', ({ roomId, password, seat } = {}, ack) => {
     try {
-      const { room, user } = roomManager.joinRoom(userId, roomId, password);
+      const { room, user } = roomManager.joinRoom(userId, roomId, password, seat);
       if (typeof ack === 'function') {
         ack({
           ok: true,
@@ -133,6 +141,25 @@ io.on('connection', (socket) => {
           gameState: room.game ? room.game.getStateForUser(userId) : null,
         });
       }
+    } catch (err) {
+      if (typeof ack === 'function') ack({ ok: false, error: err.message });
+    }
+  });
+
+  socket.on('room:switch_seat', ({ roomId, seat } = {}, ack) => {
+    try {
+      const targetRoomId = roomId || roomManager.getRoomForUser(userId)?.id;
+      const room = roomManager.switchSeat(userId, targetRoomId, seat);
+      if (typeof ack === 'function') ack({ ok: true, room: roomManager.serializeRoom(room) });
+    } catch (err) {
+      if (typeof ack === 'function') ack({ ok: false, error: err.message });
+    }
+  });
+
+  socket.on('room:send_treat', ({ targetUserId, treatId } = {}, ack) => {
+    try {
+      const result = roomManager.sendTreat(userId, targetUserId, treatId);
+      if (typeof ack === 'function') ack({ ok: true, user: result.sender, treatEvent: result.treatEvent });
     } catch (err) {
       if (typeof ack === 'function') ack({ ok: false, error: err.message });
     }

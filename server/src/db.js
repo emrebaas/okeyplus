@@ -23,6 +23,8 @@ db.exec(`
     password_hash TEXT NOT NULL,
     avatar TEXT NOT NULL DEFAULT 'preset:0',
     balance INTEGER NOT NULL DEFAULT ${STARTING_BALANCE},
+    xp INTEGER NOT NULL DEFAULT 0,
+    level INTEGER NOT NULL DEFAULT 1,
     games_played INTEGER NOT NULL DEFAULT 0,
     games_won INTEGER NOT NULL DEFAULT 0,
     last_daily_bonus INTEGER NOT NULL DEFAULT 0,
@@ -40,11 +42,44 @@ db.exec(`
   );
 `);
 
-// Safe migration if database already existed without avatar column
-try {
-  db.exec(`ALTER TABLE users ADD COLUMN avatar TEXT NOT NULL DEFAULT 'preset:0';`);
-} catch (_) {
-  // Column already exists
+// Safe migrations if database already existed
+for (const sql of [
+  `ALTER TABLE users ADD COLUMN avatar TEXT NOT NULL DEFAULT 'preset:0';`,
+  `ALTER TABLE users ADD COLUMN xp INTEGER NOT NULL DEFAULT 0;`,
+  `ALTER TABLE users ADD COLUMN level INTEGER NOT NULL DEFAULT 1;`,
+]) {
+  try {
+    db.exec(sql);
+  } catch (_) {}
+}
+
+function computeLevelInfo(xpValue) {
+  const xp = Math.max(0, Number(xpValue) || 0);
+  const thresholds = [0, 100, 250, 500, 900, 1500];
+  let level = 1;
+  let currentFloor = 0;
+  let nextThreshold = 100;
+
+  if (xp >= 1500) {
+    const extra = Math.floor((xp - 1500) / 600);
+    level = 6 + extra;
+    currentFloor = 1500 + extra * 600;
+    nextThreshold = currentFloor + 600;
+  } else {
+    for (let i = thresholds.length - 1; i >= 0; i--) {
+      if (xp >= thresholds[i]) {
+        level = i + 1;
+        currentFloor = thresholds[i];
+        nextThreshold = thresholds[i + 1] || 1500;
+        break;
+      }
+    }
+  }
+
+  const titles = ['Çırak', 'Kalfa', 'Usta', 'Kıdemli Usta', 'Kahve Ağası', '101 Efsanesi'];
+  const rankTitle = titles[Math.min(level - 1, titles.length - 1)];
+
+  return { level, xp, currentFloor, nextThreshold, rankTitle };
 }
 
 function randomPresetAvatar() {
@@ -54,12 +89,18 @@ function randomPresetAvatar() {
 
 function sanitizeUser(row) {
   if (!row) return null;
+  const lvl = computeLevelInfo(row.xp || 0);
   return {
     id: row.id,
     email: row.email,
     username: row.username,
     avatar: row.avatar || 'preset:0',
     balance: row.balance,
+    xp: lvl.xp,
+    level: lvl.level,
+    rankTitle: lvl.rankTitle,
+    nextLevelXp: lvl.nextThreshold,
+    currentLevelXp: lvl.currentFloor,
     gamesPlayed: row.games_played,
     gamesWon: row.games_won,
     createdAt: row.created_at,
@@ -212,13 +253,40 @@ function transferCoins(fromUserId, toIdentifier, amount) {
   };
 }
 
-function recordMatchResult(userId, won) {
+function recordMatchResult(userId, won, xpEarned = 30) {
+  const row = db.prepare('SELECT xp FROM users WHERE id = ?').get(userId);
+  const newXp = (row ? row.xp : 0) + Math.max(0, xpEarned);
+  const lvl = computeLevelInfo(newXp);
   db.prepare(`
     UPDATE users
     SET games_played = games_played + 1,
-        games_won = games_won + ?
+        games_won = games_won + ?,
+        xp = ?,
+        level = ?
     WHERE id = ?
-  `).run(won ? 1 : 0, userId);
+  `).run(won ? 1 : 0, newXp, lvl.level, userId);
+  return findUserById(userId);
+}
+
+function addXp(userId, xpAmount) {
+  const row = db.prepare('SELECT xp FROM users WHERE id = ?').get(userId);
+  if (!row) return null;
+  const newXp = (row.xp || 0) + Math.max(0, xpAmount);
+  const lvl = computeLevelInfo(newXp);
+  db.prepare('UPDATE users SET xp = ?, level = ? WHERE id = ?').run(newXp, lvl.level, userId);
+  return findUserById(userId);
+}
+
+function getLeaderboard(limit = 50) {
+  const rows = db.prepare(`
+    SELECT * FROM users
+    ORDER BY xp DESC, games_won DESC, balance DESC
+    LIMIT ?
+  `).all(limit);
+  return rows.map((r, idx) => ({
+    rank: idx + 1,
+    ...sanitizeUser(r),
+  }));
 }
 
 function claimDailyBonus(userId) {
@@ -260,6 +328,7 @@ function getTransactions(userId, limit = 20) {
 
 module.exports = {
   STARTING_BALANCE,
+  computeLevelInfo,
   createUser,
   findUserByEmail,
   findUserByEmailOrUsername,
@@ -269,6 +338,8 @@ module.exports = {
   creditBalance,
   transferCoins,
   recordMatchResult,
+  addXp,
+  getLeaderboard,
   claimDailyBonus,
   getTransactions,
 };

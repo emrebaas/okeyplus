@@ -2,6 +2,15 @@ const { v4: uuidv4 } = require('uuid');
 const db = require('./db');
 const { Okey101Game } = require('./okey101/gameEngine');
 
+const KIRAATHANE_TREATS = [
+  { id: 'tea', name: 'Tavşan Kanı Çay', emoji: '☕', price: 25 },
+  { id: 'oralet', name: 'Portakallı Oralet', emoji: '🧃', price: 40 },
+  { id: 'coffee', name: 'Orta Türk Kahvesi', emoji: '🫖', price: 50 },
+  { id: 'toast', name: 'Kaşarlı Tost', emoji: '🥪', price: 100 },
+  { id: 'kunefe', name: 'Sıcak Künefe', emoji: '🍮', price: 250 },
+  { id: 'hookah', name: 'Özel Nargile', emoji: '💨', price: 500 },
+];
+
 class RoomManager {
   constructor(io) {
     this.io = io;
@@ -99,7 +108,16 @@ class RoomManager {
       playerCount: r.seats.filter(Boolean).length,
       maxPlayers: 4,
       players: r.seats.map((s, idx) =>
-        s ? { seat: idx, userId: s.userId, username: s.username, avatar: s.avatar, isBot: s.isBot } : null
+        s
+          ? {
+              seat: idx,
+              userId: s.userId,
+              username: s.username,
+              avatar: s.avatar,
+              level: s.level || 1,
+              isBot: s.isBot,
+            }
+          : null
       ),
     }));
   }
@@ -129,7 +147,7 @@ class RoomManager {
     return room;
   }
 
-  joinRoom(userId, roomId, password = null) {
+  joinRoom(userId, roomId, password = null, preferredSeat = null) {
     const room = this.rooms.get(roomId);
     if (!room) throw new Error('Oda bulunamadı.');
 
@@ -162,8 +180,17 @@ class RoomManager {
       throw new Error('Oda şifresi hatalı.');
     }
 
-    const emptyIdx = room.seats.findIndex((s) => s === null);
-    if (emptyIdx === -1) {
+    let targetIdx = -1;
+    if (preferredSeat !== null && preferredSeat !== undefined) {
+      const pSeat = Number(preferredSeat);
+      if (Number.isInteger(pSeat) && pSeat >= 0 && pSeat < 4 && room.seats[pSeat] === null) {
+        targetIdx = pSeat;
+      }
+    }
+    if (targetIdx === -1) {
+      targetIdx = room.seats.findIndex((s) => s === null);
+    }
+    if (targetIdx === -1) {
       throw new Error('Masa dolu (4/4 oyuncu).');
     }
 
@@ -174,11 +201,12 @@ class RoomManager {
       `${room.name} masa giriş ücreti`
     );
 
-    room.seats[emptyIdx] = {
-      seat: emptyIdx,
+    room.seats[targetIdx] = {
+      seat: targetIdx,
       userId: updatedUser.id,
       username: updatedUser.username,
-      avatar: updatedUser.avatar || `preset:${emptyIdx}`,
+      avatar: updatedUser.avatar || `preset:${targetIdx}`,
+      level: updatedUser.level || 1,
       isBot: false,
       paidFee: room.entryFee,
       connected: true,
@@ -202,6 +230,33 @@ class RoomManager {
     }
 
     return { room, user: updatedUser };
+  }
+
+  switchSeat(userId, roomId, targetSeat) {
+    const room = this.rooms.get(roomId);
+    if (!room) throw new Error('Oda bulunamadı.');
+    if (room.status !== 'waiting') throw new Error('Oyun başladıktan sonra koltuk değiştirilemez.');
+
+    const tSeat = Number(targetSeat);
+    if (!Number.isInteger(tSeat) || tSeat < 0 || tSeat > 3) {
+      throw new Error('Geçersiz koltuk seçimi.');
+    }
+    if (room.seats[tSeat] !== null) {
+      throw new Error('Bu koltuk zaten dolu.');
+    }
+
+    const currentIdx = room.seats.findIndex((s) => s && s.userId === userId);
+    if (currentIdx === -1) throw new Error('Bu masada oturmuyorsunuz.');
+
+    const seatObj = room.seats[currentIdx];
+    room.seats[currentIdx] = null;
+    seatObj.seat = tSeat;
+    room.seats[tSeat] = seatObj;
+
+    this._pushSystemChat(room, `${seatObj.username} ${tSeat + 1}. koltuğa geçti.`);
+    this.emitRoomSnapshot(room);
+    this.broadcastRoomList();
+    return room;
   }
 
   fillWithBotsAndStart(userId, roomId) {
@@ -314,18 +369,20 @@ class RoomManager {
     room.status = 'finished';
     const winnerId = summary.matchWinner.userId;
     const pot = room.pot;
+    const isOkeyFinish = summary.finishReason === 'okey_finish';
 
     const updatedBalances = {};
+    const updatedUsers = {};
     for (const s of room.seats) {
       if (!s || s.isBot) continue;
       const isWinner = s.userId === winnerId;
-      db.recordMatchResult(s.userId, isWinner);
+      const xpEarned = isWinner ? (isOkeyFinish ? 160 : 120) : 35;
+      let latestUser = db.recordMatchResult(s.userId, isWinner, xpEarned);
       if (isWinner && pot > 0) {
-        const updated = db.creditBalance(s.userId, pot, 'room_win', `${room.name} masa kazancı`);
-        updatedBalances[s.userId] = updated.balance;
-      } else {
-        updatedBalances[s.userId] = db.findUserById(s.userId).balance;
+        latestUser = db.creditBalance(s.userId, pot, 'room_win', `${room.name} masa kazancı`);
       }
+      updatedBalances[s.userId] = latestUser.balance;
+      updatedUsers[s.userId] = latestUser;
       this.userRoomMap.delete(s.userId);
     }
 
@@ -334,6 +391,7 @@ class RoomManager {
       pot,
       summary,
       updatedBalances,
+      updatedUsers,
     });
 
     this.emitRoomSnapshot(room);
@@ -459,6 +517,46 @@ class RoomManager {
     this.io.to(room.id).emit('room:snapshot', this.serializeRoom(room));
   }
 
+  sendTreat(fromUserId, targetUserId, treatId) {
+    const room = this.getRoomForUser(fromUserId);
+    if (!room) throw new Error('İkram göndermek için bir masada olmalısınız.');
+
+    const senderSeat = room.seats.find((s) => s && s.userId === fromUserId);
+    const targetSeat = room.seats.find((s) => s && s.userId === targetUserId);
+    if (!senderSeat || !targetSeat) {
+      throw new Error('Alıcı oyuncu bu masada bulunamadı.');
+    }
+
+    const treat = KIRAATHANE_TREATS.find((t) => t.id === treatId);
+    if (!treat) throw new Error('Geçersiz ikram seçimi.');
+
+    let updatedSender = db.deductBalance(
+      fromUserId,
+      treat.price,
+      'treat_sent',
+      `${targetSeat.username} oyuncusuna ${treat.name} ikramı`
+    );
+    updatedSender = db.addXp(fromUserId, 5) || updatedSender;
+
+    const eventPayload = {
+      id: uuidv4(),
+      senderId: fromUserId,
+      senderName: senderSeat.username,
+      targetUserId,
+      targetName: targetSeat.username,
+      targetSeat: targetSeat.seat,
+      treat,
+      timestamp: Date.now(),
+    };
+
+    this.io.to(room.id).emit('room:treat', eventPayload);
+    this._pushSystemChat(
+      room,
+      `${senderSeat.username}, ${targetSeat.username} oyuncusuna ${treat.emoji} ${treat.name} ısmarladı!`
+    );
+    return { sender: updatedSender, treatEvent: eventPayload };
+  }
+
   serializeRoom(room) {
     return {
       id: room.id,
@@ -476,6 +574,7 @@ class RoomManager {
               userId: s.userId,
               username: s.username,
               avatar: s.avatar || `preset:${idx}`,
+              level: s.level || 1,
               isBot: s.isBot,
               connected: s.connected,
               micEnabled: s.micEnabled,
@@ -539,4 +638,4 @@ class RoomManager {
   }
 }
 
-module.exports = { RoomManager };
+module.exports = { RoomManager, KIRAATHANE_TREATS };
