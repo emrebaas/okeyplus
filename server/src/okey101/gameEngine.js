@@ -10,9 +10,10 @@ const {
 } = require('./rules');
 
 class Okey101Game {
-  constructor({ roomId, players, roundsTotal = 1, onStateChange, onMatchEnd, onSystemChat }) {
+  constructor({ roomId, players, roundsTotal = 1, katlamali = false, onStateChange, onMatchEnd, onSystemChat }) {
     this.roomId = roomId;
     this.roundsTotal = roundsTotal;
+    this.katlamali = Boolean(katlamali);
     this.currentRound = 0;
     this.onStateChange = onStateChange;
     this.onMatchEnd = onMatchEnd;
@@ -23,6 +24,7 @@ class Okey101Game {
       seat: idx,
       userId: p.userId,
       username: p.username,
+      avatar: p.avatar || `preset:${idx}`,
       isBot: Boolean(p.isBot),
       totalScore: 0,
       hand: [],
@@ -36,6 +38,8 @@ class Okey101Game {
     this.deck = [];
     this.indicator = null;
     this.okeyDef = null;
+    this.minOpenPoints = 101;
+    this.minOpenPairs = 5;
     this.discards = [[], [], [], []]; // discard pile per seat
     this.tableMelds = []; // { id, ownerSeat, ownerName, type: 'run'|'set'|'pair', tiles: [...] }
     this.currentTurn = 0;
@@ -69,6 +73,8 @@ class Okey101Game {
     this.discards = [[], [], [], []];
     this.tableMelds = [];
     this.lastRoundSummary = null;
+    this.minOpenPoints = 101;
+    this.minOpenPairs = 5;
 
     for (let i = 0; i < 4; i++) {
       const p = this.players[i];
@@ -115,7 +121,7 @@ class Okey101Game {
       return;
     }
 
-    const TURN_MS = 60000;
+    const TURN_MS = 30000;
     this.turnDeadline = Date.now() + TURN_MS;
     const activeSeat = this.currentTurn;
 
@@ -170,7 +176,10 @@ class Okey101Game {
     if (!player.openedMode) {
       const candidateMelds = this._findGreedyMelds(player.hand);
       const totalPts = candidateMelds.reduce((s, m) => s + m.points, 0);
-      if (totalPts >= 101 && player.hand.length - candidateMelds.reduce((s, m) => s + m.tileIds.length, 0) >= 1) {
+      if (
+        totalPts >= this.minOpenPoints &&
+        player.hand.length - candidateMelds.reduce((s, m) => s + m.tileIds.length, 0) >= 1
+      ) {
         this.openHand(
           player.userId,
           'normal',
@@ -393,8 +402,8 @@ class Okey101Game {
 
     const validation =
       mode === 'doubles'
-        ? validateOpenDoubles(tileGroups, this.okeyDef, 5)
-        : validateOpenNormal(tileGroups, this.okeyDef, 101);
+        ? validateOpenDoubles(tileGroups, this.okeyDef, this.minOpenPairs)
+        : validateOpenNormal(tileGroups, this.okeyDef, this.minOpenPoints);
 
     if (!validation.valid) {
       return { ok: false, error: validation.reason };
@@ -406,6 +415,14 @@ class Okey101Game {
     player.hasTakenDiscardThisTurn = false;
     player.takenDiscardTile = null;
     player.takenFromSeat = null;
+
+    if (this.katlamali) {
+      if (validation.mode === 'doubles') {
+        this.minOpenPairs = validation.melds.length + 1;
+      } else {
+        this.minOpenPoints = validation.totalPoints + 1;
+      }
+    }
 
     for (const m of validation.melds) {
       this.tableMelds.push({
@@ -422,7 +439,12 @@ class Okey101Game {
       validation.mode === 'doubles'
         ? `${validation.melds.length} çift ile ÇİFT açtı!`
         : `${validation.totalPoints} puan ile elini açtı!`;
-    this._emitSystemChat(`${player.username} ${openDesc}`);
+    const katlamaInfo = this.katlamali
+      ? validation.mode === 'doubles'
+        ? ` (Yeni çift barajı: ${this.minOpenPairs})`
+        : ` (Yeni açma barajı: ${this.minOpenPoints})`
+      : '';
+    this._emitSystemChat(`${player.username} ${openDesc}${katlamaInfo}`);
 
     if (player.hand.length === 0) {
       this._finishRoundByWin(player.seat, false);
@@ -737,6 +759,9 @@ class Okey101Game {
       roomId: this.roomId,
       currentRound: this.currentRound,
       roundsTotal: this.roundsTotal,
+      katlamali: this.katlamali,
+      minOpenPoints: this.minOpenPoints,
+      minOpenPairs: this.minOpenPairs,
       indicator: this.indicator,
       okeyDef: this.okeyDef,
       deckCount: this.deck.length,
@@ -751,8 +776,9 @@ class Okey101Game {
         seat: p.seat,
         userId: p.userId,
         username: p.username,
+        avatar: p.avatar,
         isBot: p.isBot,
-        tileCount: p.hand.length,
+        tileCount: p.userId === userId ? p.hand.length : null,
         openedMode: p.openedMode,
         penalties: p.penalties,
         totalScore: p.totalScore,

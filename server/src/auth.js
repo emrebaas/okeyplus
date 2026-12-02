@@ -37,7 +37,7 @@ const router = express.Router();
 
 router.post('/register', async (req, res) => {
   try {
-    const { email, username, password } = req.body || {};
+    const { email, username, password, avatar } = req.body || {};
     if (!email || !EMAIL_REGEX.test(String(email).trim())) {
       return res.status(400).json({ error: 'Geçerli bir e-posta adresi girin.' });
     }
@@ -54,13 +54,13 @@ router.post('/register', async (req, res) => {
     }
 
     const passwordHash = await bcrypt.hash(String(password), 10);
-    const user = db.createUser({ email, username, passwordHash });
+    const user = db.createUser({ email, username, passwordHash, avatar });
     const token = signToken(user);
 
     return res.status(201).json({
       token,
       user,
-      message: `Kayıt başarılı! Başlangıç hediyesi ${db.STARTING_BALANCE} Altın hesabınıza tanımlandı.`,
+      message: `Kayıt başarılı! Başlangıç hediyesi ${db.STARTING_BALANCE} Jeton hesabınıza tanımlandı.`,
     });
   } catch (err) {
     console.error('Register error:', err);
@@ -105,8 +105,18 @@ router.post('/daily-bonus', authMiddleware, (req, res) => {
     res.json({
       user: result.user,
       bonusAmount: result.bonusAmount,
-      message: `${result.bonusAmount} Altın günlük destek bonusu eklendi!`,
+      message: `${result.bonusAmount} Jeton günlük destek bonusu eklendi!`,
     });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+router.post('/avatar', authMiddleware, (req, res) => {
+  try {
+    const { avatar } = req.body || {};
+    const user = db.updateUserAvatar(req.user.id, avatar);
+    res.json({ user, message: 'Profil resmi güncellendi.' });
   } catch (err) {
     res.status(400).json({ error: err.message });
   }

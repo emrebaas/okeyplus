@@ -13,28 +13,29 @@ class RoomManager {
 
   _seedDefaultRooms() {
     const presets = [
-      { id: 'room-kahve-500', name: 'Acemi Kahvehane', entryFee: 500, roundsTotal: 1, permanent: true },
-      { id: 'room-usta-1000', name: 'Usta Salonu', entryFee: 1000, roundsTotal: 1, permanent: true },
-      { id: 'room-vip-2500', name: 'VIP Kulüp', entryFee: 2500, roundsTotal: 3, permanent: true },
-      { id: 'room-kral-5000', name: 'Kral Masası', entryFee: 5000, roundsTotal: 3, permanent: true },
+      { id: 'room-kahve-500', name: 'Acemi Kahvehane', entryFee: 500, roundsTotal: 1, katlamali: false, permanent: true },
+      { id: 'room-usta-1000', name: 'Usta Salonu', entryFee: 1000, roundsTotal: 1, katlamali: true, permanent: true },
+      { id: 'room-vip-2500', name: 'VIP Kulüp', entryFee: 2500, roundsTotal: 3, katlamali: true, permanent: true },
+      { id: 'room-kral-5000', name: 'Kral Masası', entryFee: 5000, roundsTotal: 3, katlamali: true, permanent: true },
     ];
     for (const p of presets) {
       this.rooms.set(p.id, this._createRoomObject(p));
     }
   }
 
-  _createRoomObject({ id, name, entryFee, roundsTotal = 1, password = null, hostUserId = null, permanent = false }) {
+  _createRoomObject({ id, name, entryFee, roundsTotal = 1, katlamali = false, password = null, hostUserId = null, permanent = false }) {
     return {
       id: id || `room-${uuidv4().slice(0, 8)}`,
       name,
       entryFee: Number(entryFee),
       roundsTotal: Number(roundsTotal),
+      katlamali: Boolean(katlamali),
       password: password || null,
       hostUserId,
       permanent,
       status: 'waiting', // 'waiting' | 'playing' | 'finished'
       pot: 0,
-      seats: [null, null, null, null], // { userId, username, isBot, paidFee, connected, micEnabled, speaking }
+      seats: [null, null, null, null], // { userId, username, avatar, isBot, paidFee, connected, micEnabled, speaking }
       chatHistory: [],
       game: null,
       createdAt: Date.now(),
@@ -89,24 +90,25 @@ class RoomManager {
       name: r.name,
       entryFee: r.entryFee,
       roundsTotal: r.roundsTotal,
+      katlamali: r.katlamali,
       hasPassword: Boolean(r.password),
       status: r.status,
       pot: r.pot,
       playerCount: r.seats.filter(Boolean).length,
       maxPlayers: 4,
       players: r.seats.map((s, idx) =>
-        s ? { seat: idx, userId: s.userId, username: s.username, isBot: s.isBot } : null
+        s ? { seat: idx, userId: s.userId, username: s.username, avatar: s.avatar, isBot: s.isBot } : null
       ),
     }));
   }
 
-  createRoom(user, { name, entryFee, roundsTotal = 1, password = null }) {
+  createRoom(user, { name, entryFee, roundsTotal = 1, katlamali = false, password = null }) {
     if (!name || String(name).trim().length < 2) {
       throw new Error('Oda adı en az 2 karakter olmalıdır.');
     }
     const fee = Number(entryFee);
     if (!Number.isFinite(fee) || fee < 100 || fee > 100000) {
-      throw new Error('Giriş ücreti 100 ile 100.000 Altın arasında olmalıdır.');
+      throw new Error('Giriş ücreti 100 ile 100.000 Jeton arasında olmalıdır.');
     }
     const rounds = Number(roundsTotal) === 3 ? 3 : 1;
 
@@ -114,6 +116,7 @@ class RoomManager {
       name: String(name).trim().slice(0, 32),
       entryFee: Math.floor(fee),
       roundsTotal: rounds,
+      katlamali: Boolean(katlamali),
       password: password ? String(password).trim() : null,
       hostUserId: user.id,
       permanent: false,
@@ -173,6 +176,7 @@ class RoomManager {
       seat: emptyIdx,
       userId: updatedUser.id,
       username: updatedUser.username,
+      avatar: updatedUser.avatar || `preset:${emptyIdx}`,
       isBot: false,
       paidFee: room.entryFee,
       connected: true,
@@ -213,6 +217,7 @@ class RoomManager {
           seat: i,
           userId: `bot-${room.id}-${i}`,
           username: botNames[botIdx++ % botNames.length],
+          avatar: `preset:${(i + 4) % 12}`,
           isBot: true,
           paidFee: room.entryFee,
           connected: true,
@@ -287,6 +292,7 @@ class RoomManager {
       roomId: room.id,
       players: room.seats,
       roundsTotal: room.roundsTotal,
+      katlamali: room.katlamali,
       onStateChange: () => {
         this.emitGameStateToRoom(room);
       },
@@ -457,6 +463,7 @@ class RoomManager {
       name: room.name,
       entryFee: room.entryFee,
       roundsTotal: room.roundsTotal,
+      katlamali: room.katlamali,
       status: room.status,
       pot: room.pot,
       hostUserId: room.hostUserId,
@@ -466,6 +473,7 @@ class RoomManager {
               seat: idx,
               userId: s.userId,
               username: s.username,
+              avatar: s.avatar || `preset:${idx}`,
               isBot: s.isBot,
               connected: s.connected,
               micEnabled: s.micEnabled,
@@ -475,6 +483,27 @@ class RoomManager {
       ),
       chatHistory: room.chatHistory,
     };
+  }
+
+  notifyUserBalance(userId, balance, message = null) {
+    const sockets = this.userSockets.get(userId);
+    if (!sockets) return;
+    for (const sid of sockets) {
+      this.io.to(sid).emit('user:balance_updated', { balance, message });
+    }
+  }
+
+  updateSeatAvatar(userId, avatar) {
+    const room = this.getRoomForUser(userId);
+    if (!room) return;
+    const seat = room.seats.find((s) => s && s.userId === userId);
+    if (seat) seat.avatar = avatar;
+    if (room.game) {
+      const gp = room.game.players.find((p) => p.userId === userId);
+      if (gp) gp.avatar = avatar;
+      this.emitGameStateToRoom(room);
+    }
+    this.emitRoomSnapshot(room);
   }
 
   emitGameStateToRoom(room) {

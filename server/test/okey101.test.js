@@ -215,21 +215,83 @@ test('GameEngine deals 22 to starter, 21 to others, and enforces turn draw/disca
   }
 });
 
-test('SQLite economy gives 10,000 starting coins and atomically handles room entry & win payout', () => {
+test('SQLite economy gives 10,000 starting coins, handles entry/win, avatar, and coin transfer', () => {
   const user = db.createUser({
     email: 'test@example.com',
     username: 'TestOyuncu',
     passwordHash: 'hash123',
   });
   assert.equal(user.balance, 10000);
+  assert.ok(user.avatar.startsWith('preset:'));
+
+  const updatedAvatar = db.updateUserAvatar(user.id, 'preset:7');
+  assert.equal(updatedAvatar.avatar, 'preset:7');
+
+  const user2 = db.createUser({
+    email: 'test2@example.com',
+    username: 'AliciOyuncu',
+    passwordHash: 'hash123',
+  });
+
+  const transfer = db.transferCoins(user.id, 'AliciOyuncu', 1500);
+  assert.equal(transfer.sender.balance, 8500);
+  assert.equal(transfer.recipient.balance, 11500);
 
   const afterEntry = db.deductBalance(user.id, 1000, 'room_entry', 'Test masa');
-  assert.equal(afterEntry.balance, 9000);
+  assert.equal(afterEntry.balance, 7500);
 
   assert.throws(() => {
     db.deductBalance(user.id, 50000, 'room_entry', 'Too expensive');
   });
 
   const afterWin = db.creditBalance(user.id, 4000, 'room_win', 'Pot');
-  assert.equal(afterWin.balance, 13000);
+  assert.equal(afterWin.balance, 11500);
+});
+
+test('Katlamalı mode raises opening bar and hides opponent tile counts', () => {
+  const players = [
+    { userId: 'u1', username: 'A', isBot: false },
+    { userId: 'u2', username: 'B', isBot: false },
+    { userId: 'u3', username: 'C', isBot: false },
+    { userId: 'u4', username: 'D', isBot: false },
+  ];
+  const game = new Okey101Game({
+    roomId: 'katlama-test',
+    players,
+    roundsTotal: 1,
+    katlamali: true,
+  });
+
+  try {
+    game.okeyDef = { color: 'red', number: 1 };
+    game.players[0].hand = [
+      tile('blue', 10, 'b10'),
+      tile('blue', 11, 'b11'),
+      tile('blue', 12, 'b12'),
+      tile('blue', 13, 'b13'), // 46
+      tile('black', 10, 'k10'),
+      tile('black', 11, 'k11'),
+      tile('black', 12, 'k12'), // 33
+      tile('red', 9, 'r9'),
+      tile('blue', 9, 'b9'),
+      tile('yellow', 9, 'y9'), // 27 -> total 106
+      tile('yellow', 2, 'y2'), // extra to discard
+    ];
+
+    const openRes = game.openHand('u1', 'normal', [
+      ['b10', 'b11', 'b12', 'b13'],
+      ['k10', 'k11', 'k12'],
+      ['r9', 'b9', 'y9'],
+    ]);
+    assert.equal(openRes.ok, true);
+    assert.equal(game.minOpenPoints, 107);
+
+    const stateForU2 = game.getStateForUser('u2');
+    assert.equal(stateForU2.katlamali, true);
+    assert.equal(stateForU2.minOpenPoints, 107);
+    assert.equal(stateForU2.players[0].tileCount, null); // Opponent count hidden!
+    assert.equal(stateForU2.players[1].tileCount, 21); // Own count visible
+  } finally {
+    game.destroy();
+  }
 });

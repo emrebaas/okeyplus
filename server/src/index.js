@@ -42,6 +42,24 @@ app.post('/api/rooms', authMiddleware, (req, res) => {
   }
 });
 
+app.post('/api/auth/transfer', authMiddleware, (req, res) => {
+  try {
+    const { recipient, amount } = req.body || {};
+    const result = db.transferCoins(req.user.id, recipient, amount);
+    roomManager.notifyUserBalance(
+      result.recipient.id,
+      result.recipient.balance,
+      `${result.sender.username} size ${result.amount} Jeton gönderdi!`
+    );
+    res.json({
+      user: result.sender,
+      message: `${result.recipient.username} oyuncusuna ${result.amount} Jeton gönderildi.`,
+    });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
 // Socket.IO JWT Auth Middleware
 io.use((socket, next) => {
   try {
@@ -203,6 +221,36 @@ io.on('connection', (socket) => {
 
   socket.on('voice:ice', ({ targetUserId, candidate } = {}) => {
     roomManager.relayVoiceSignal(userId, targetUserId, 'voice:ice', { candidate });
+  });
+
+  socket.on('user:update_avatar', ({ avatar } = {}, ack) => {
+    try {
+      const updated = db.updateUserAvatar(userId, avatar);
+      roomManager.updateSeatAvatar(userId, updated.avatar);
+      if (typeof ack === 'function') ack({ ok: true, user: updated });
+    } catch (err) {
+      if (typeof ack === 'function') ack({ ok: false, error: err.message });
+    }
+  });
+
+  socket.on('user:transfer', ({ recipient, amount } = {}, ack) => {
+    try {
+      const result = db.transferCoins(userId, recipient, amount);
+      roomManager.notifyUserBalance(
+        result.recipient.id,
+        result.recipient.balance,
+        `${result.sender.username} size ${result.amount} Jeton gönderdi!`
+      );
+      if (typeof ack === 'function') {
+        ack({
+          ok: true,
+          user: result.sender,
+          message: `${result.recipient.username} oyuncusuna ${result.amount} Jeton gönderildi.`,
+        });
+      }
+    } catch (err) {
+      if (typeof ack === 'function') ack({ ok: false, error: err.message });
+    }
   });
 
   socket.on('disconnect', () => {

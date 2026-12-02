@@ -4,6 +4,7 @@ const { DatabaseSync } = require('node:sqlite');
 const { v4: uuidv4 } = require('uuid');
 
 const STARTING_BALANCE = 10000;
+const AVATAR_PRESET_COUNT = 12;
 
 const dataDir = path.join(__dirname, '..', 'data');
 if (!fs.existsSync(dataDir)) {
@@ -20,6 +21,7 @@ db.exec(`
     email TEXT UNIQUE NOT NULL,
     username TEXT NOT NULL,
     password_hash TEXT NOT NULL,
+    avatar TEXT NOT NULL DEFAULT 'preset:0',
     balance INTEGER NOT NULL DEFAULT ${STARTING_BALANCE},
     games_played INTEGER NOT NULL DEFAULT 0,
     games_won INTEGER NOT NULL DEFAULT 0,
@@ -38,12 +40,25 @@ db.exec(`
   );
 `);
 
+// Safe migration if database already existed without avatar column
+try {
+  db.exec(`ALTER TABLE users ADD COLUMN avatar TEXT NOT NULL DEFAULT 'preset:0';`);
+} catch (_) {
+  // Column already exists
+}
+
+function randomPresetAvatar() {
+  const idx = Math.floor(Math.random() * AVATAR_PRESET_COUNT);
+  return `preset:${idx}`;
+}
+
 function sanitizeUser(row) {
   if (!row) return null;
   return {
     id: row.id,
     email: row.email,
     username: row.username,
+    avatar: row.avatar || 'preset:0',
     balance: row.balance,
     gamesPlayed: row.games_played,
     gamesWon: row.games_won,
@@ -51,18 +66,19 @@ function sanitizeUser(row) {
   };
 }
 
-function createUser({ email, username, passwordHash }) {
+function createUser({ email, username, passwordHash, avatar = null }) {
   const id = uuidv4();
   const now = Date.now();
   const normalizedEmail = email.trim().toLowerCase();
   const cleanUsername = username.trim();
+  const chosenAvatar = avatar || randomPresetAvatar();
 
   db.exec('BEGIN');
   try {
     db.prepare(`
-      INSERT INTO users (id, email, username, password_hash, balance, created_at)
-      VALUES (?, ?, ?, ?, ?, ?)
-    `).run(id, normalizedEmail, cleanUsername, passwordHash, STARTING_BALANCE, now);
+      INSERT INTO users (id, email, username, password_hash, avatar, balance, created_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
+    `).run(id, normalizedEmail, cleanUsername, passwordHash, chosenAvatar, STARTING_BALANCE, now);
 
     db.prepare(`
       INSERT INTO transactions (id, user_id, amount, type, description, created_at)
@@ -83,9 +99,26 @@ function findUserByEmail(email) {
   return row || null;
 }
 
+function findUserByEmailOrUsername(identifier) {
+  const clean = String(identifier || '').trim();
+  if (!clean) return null;
+  const byEmail = db.prepare('SELECT * FROM users WHERE LOWER(email) = LOWER(?)').get(clean);
+  if (byEmail) return byEmail;
+  return db.prepare('SELECT * FROM users WHERE LOWER(username) = LOWER(?)').get(clean) || null;
+}
+
 function findUserById(id) {
   const row = db.prepare('SELECT * FROM users WHERE id = ?').get(id);
   return sanitizeUser(row);
+}
+
+function updateUserAvatar(userId, avatar) {
+  const clean = String(avatar || '').trim();
+  if (!clean || clean.length > 350000) {
+    throw new Error('Geçersiz veya çok büyük profil resmi.');
+  }
+  db.prepare('UPDATE users SET avatar = ? WHERE id = ?').run(clean, userId);
+  return findUserById(userId);
 }
 
 function deductBalance(userId, amount, type, description) {
@@ -94,9 +127,7 @@ function deductBalance(userId, amount, type, description) {
   db.exec('BEGIN');
   try {
     const user = db.prepare('SELECT balance FROM users WHERE id = ?').get(userId);
-    if (!user) {
-      throw new Error('Kullanıcı bulunamadı.');
-    }
+    if (!user) throw new Error('Kullanıcı bulunamadı.');
     if (user.balance < amount) {
       throw new Error(`Yetersiz bakiye. Gereken: ${amount}, Mevcut: ${user.balance}`);
     }
@@ -119,9 +150,7 @@ function creditBalance(userId, amount, type, description) {
   db.exec('BEGIN');
   try {
     const user = db.prepare('SELECT id FROM users WHERE id = ?').get(userId);
-    if (!user) {
-      throw new Error('Kullanıcı bulunamadı.');
-    }
+    if (!user) throw new Error('Kullanıcı bulunamadı.');
     db.prepare('UPDATE users SET balance = balance + ? WHERE id = ?').run(amount, userId);
     db.prepare(`
       INSERT INTO transactions (id, user_id, amount, type, description, created_at)
@@ -133,6 +162,54 @@ function creditBalance(userId, amount, type, description) {
     throw err;
   }
   return findUserById(userId);
+}
+
+function transferCoins(fromUserId, toIdentifier, amount) {
+  const numAmount = Math.floor(Number(amount));
+  if (!Number.isFinite(numAmount) || numAmount < 50) {
+    throw new Error('En az 50 jeton gönderebilirsiniz.');
+  }
+  const recipientRow = findUserByEmailOrUsername(toIdentifier);
+  if (!recipientRow) {
+    throw new Error('Alıcı oyuncu bulunamadı (e-posta veya oyuncu adını kontrol edin).');
+  }
+  if (recipientRow.id === fromUserId) {
+    throw new Error('Kendinize jeton gönderemezsiniz.');
+  }
+
+  const now = Date.now();
+  db.exec('BEGIN');
+  try {
+    const senderRow = db.prepare('SELECT id, username, balance FROM users WHERE id = ?').get(fromUserId);
+    if (!senderRow) throw new Error('Gönderen hesap bulunamadı.');
+    if (senderRow.balance < numAmount) {
+      throw new Error(`Yetersiz jeton. Mevcut bakiyeniz: ${senderRow.balance}`);
+    }
+
+    db.prepare('UPDATE users SET balance = balance - ? WHERE id = ?').run(numAmount, fromUserId);
+    db.prepare('UPDATE users SET balance = balance + ? WHERE id = ?').run(numAmount, recipientRow.id);
+
+    db.prepare(`
+      INSERT INTO transactions (id, user_id, amount, type, description, created_at)
+      VALUES (?, ?, ?, ?, ?, ?)
+    `).run(uuidv4(), fromUserId, -numAmount, 'transfer_sent', `${recipientRow.username} oyuncusuna jeton gönderildi`, now);
+
+    db.prepare(`
+      INSERT INTO transactions (id, user_id, amount, type, description, created_at)
+      VALUES (?, ?, ?, ?, ?, ?)
+    `).run(uuidv4(), recipientRow.id, numAmount, 'transfer_received', `${senderRow.username} oyuncusundan jeton geldi`, now);
+
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
+
+  return {
+    sender: findUserById(fromUserId),
+    recipient: findUserById(recipientRow.id),
+    amount: numAmount,
+  };
 }
 
 function recordMatchResult(userId, won) {
@@ -185,9 +262,12 @@ module.exports = {
   STARTING_BALANCE,
   createUser,
   findUserByEmail,
+  findUserByEmailOrUsername,
   findUserById,
+  updateUserAvatar,
   deductBalance,
   creditBalance,
+  transferCoins,
   recordMatchResult,
   claimDailyBonus,
   getTransactions,
