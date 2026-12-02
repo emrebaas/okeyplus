@@ -159,7 +159,9 @@ class Okey101Game {
     if (this.turnPhase === 'play' && player.hand.length > 0) {
       // Avoid discarding real Okey if possible
       const nonOkey = player.hand.find((t) => !isRealOkey(t, this.okeyDef)) || player.hand[player.hand.length - 1];
-      this.discardTile(player.userId, nonOkey.id, true);
+      this.discardTile(player.userId, nonOkey.id);
+    } else {
+      this._notifyState();
     }
   }
 
@@ -167,53 +169,59 @@ class Okey101Game {
     const player = this.players[seat];
     if (!player || !player.isBot) return;
 
-    if (this.turnPhase === 'draw') {
-      const res = this.drawFromDeck(player.userId, true);
-      if (!res.ok) return;
-    }
-
-    // Simple bot: try to find valid sets/runs to open if >=101, or lay off if already opened
-    if (!player.openedMode) {
-      const candidateMelds = this._findGreedyMelds(player.hand);
-      const totalPts = candidateMelds.reduce((s, m) => s + m.points, 0);
-      if (
-        totalPts >= this.minOpenPoints &&
-        player.hand.length - candidateMelds.reduce((s, m) => s + m.tileIds.length, 0) >= 1
-      ) {
-        this.openHand(
-          player.userId,
-          'normal',
-          candidateMelds.map((m) => m.tileIds)
-        );
+    try {
+      if (this.turnPhase === 'draw') {
+        const res = this.drawFromDeck(player.userId, true);
+        if (!res.ok) {
+          this._notifyState();
+          return;
+        }
       }
-    } else if (player.openedMode === 'normal') {
-      // Try laying off any non-okey tile if it keeps >=1 tile to discard
-      for (const tile of [...player.hand]) {
-        if (player.hand.length <= 1) break;
-        if (isRealOkey(tile, this.okeyDef)) continue;
-        for (const meld of this.tableMelds) {
-          if (meld.type === 'pair') continue;
-          const check = validateLayOff(meld, [tile], this.okeyDef);
-          if (check.valid) {
-            this.layOffTiles(player.userId, meld.id, [tile.id]);
-            break;
+
+      // Simple bot: try to find valid sets/runs to open if >= minOpenPoints, or lay off if already opened
+      if (!player.openedMode) {
+        const candidateMelds = this._findGreedyMelds(player.hand);
+        const totalPts = candidateMelds.reduce((s, m) => s + m.points, 0);
+        if (
+          totalPts >= this.minOpenPoints &&
+          player.hand.length - candidateMelds.reduce((s, m) => s + m.tileIds.length, 0) >= 1
+        ) {
+          this.openHand(
+            player.userId,
+            'normal',
+            candidateMelds.map((m) => m.tileIds)
+          );
+        }
+      } else if (player.openedMode === 'normal') {
+        for (const tile of [...player.hand]) {
+          if (player.hand.length <= 1) break;
+          if (isRealOkey(tile, this.okeyDef)) continue;
+          for (const meld of this.tableMelds) {
+            if (meld.type === 'pair') continue;
+            const check = validateLayOff(meld, [tile], this.okeyDef);
+            if (check.valid) {
+              this.layOffTiles(player.userId, meld.id, [tile.id]);
+              break;
+            }
           }
         }
       }
-    }
 
-    // Discard highest point non-okey, non-playable tile if possible
-    if (this.turnPhase === 'play' && this.currentTurn === seat && player.hand.length > 0) {
-      const sorted = [...player.hand].sort((a, b) => {
-        const aOkey = isRealOkey(a, this.okeyDef) ? 1 : 0;
-        const bOkey = isRealOkey(b, this.okeyDef) ? 1 : 0;
-        if (aOkey !== bOkey) return aOkey - bOkey;
-        const aPlay = canTileLayOffToAnyMeld(a, this.tableMelds, this.okeyDef) ? 1 : 0;
-        const bPlay = canTileLayOffToAnyMeld(b, this.tableMelds, this.okeyDef) ? 1 : 0;
-        if (aPlay !== bPlay) return aPlay - bPlay;
-        return b.number - a.number;
-      });
-      this.discardTile(player.userId, sorted[0].id, true);
+      if (this.turnPhase === 'play' && this.currentTurn === seat && player.hand.length > 0) {
+        const sorted = [...player.hand].sort((a, b) => {
+          const aOkey = isRealOkey(a, this.okeyDef) ? 1 : 0;
+          const bOkey = isRealOkey(b, this.okeyDef) ? 1 : 0;
+          if (aOkey !== bOkey) return aOkey - bOkey;
+          const aPlay = canTileLayOffToAnyMeld(a, this.tableMelds, this.okeyDef) ? 1 : 0;
+          const bPlay = canTileLayOffToAnyMeld(b, this.tableMelds, this.okeyDef) ? 1 : 0;
+          if (aPlay !== bPlay) return aPlay - bPlay;
+          return b.number - a.number;
+        });
+        this.discardTile(player.userId, sorted[0].id);
+      }
+    } catch (err) {
+      console.error('Bot turn error:', err);
+      this._handleTimeoutForSeat(seat);
     }
   }
 
@@ -600,7 +608,7 @@ class Okey101Game {
     return { ok: true };
   }
 
-  discardTile(userId, tileId, silent = false) {
+  discardTile(userId, tileId) {
     const check = this._requireTurn(userId, 'play');
     if (check.error) return { ok: false, error: check.error };
     const { player } = check;
@@ -640,7 +648,7 @@ class Okey101Game {
     this.currentTurn = (this.currentTurn + 1) % 4;
     this.turnPhase = 'draw';
     this._scheduleTurn();
-    if (!silent) this._notifyState();
+    this._notifyState();
     return { ok: true };
   }
 

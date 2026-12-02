@@ -295,3 +295,38 @@ test('Katlamalı mode raises opening bar and hides opponent tile counts', () => 
     game.destroy();
   }
 });
+
+test('Bot turn automatically draws, discards, and emits state change to human player', () => {
+  let stateNotifications = 0;
+  const players = [
+    { userId: 'human1', username: 'Human', isBot: false },
+    { userId: 'bot1', username: 'Bot1', isBot: true },
+    { userId: 'bot2', username: 'Bot2', isBot: true },
+    { userId: 'bot3', username: 'Bot3', isBot: true },
+  ];
+  const game = new Okey101Game({
+    roomId: 'bot-notify-test',
+    players,
+    roundsTotal: 1,
+    onStateChange: () => {
+      stateNotifications += 1;
+    },
+  });
+
+  try {
+    stateNotifications = 0;
+    // Human discards -> seat becomes 1 (Bot1)
+    game.discardTile('human1', game.players[0].hand[0].id);
+    assert.equal(game.currentTurn, 1);
+    const beforeBotCount = stateNotifications;
+
+    // Run Bot1 turn synchronously
+    game._runBotTurn(1);
+    assert.equal(game.currentTurn, 2);
+    assert.equal(game.players[1].hand.length, 21);
+    assert.ok(game.discards[1].length >= 1);
+    assert.ok(stateNotifications > beforeBotCount);
+  } finally {
+    game.destroy();
+  }
+});
