@@ -29,6 +29,13 @@ const io = new Server(server, {
 
 const roomManager = new RoomManager(io);
 
+app.get('/api/stats', (_req, res) => {
+  res.json({
+    onlineCount: roomManager.getOnlineCount(),
+    roomsCount: roomManager.rooms.size,
+  });
+});
+
 app.get('/api/rooms', authMiddleware, (_req, res) => {
   res.json({ rooms: roomManager.listRooms() });
 });
@@ -86,6 +93,7 @@ io.on('connection', (socket) => {
   roomManager.registerSocket(userId, socket.id);
 
   socket.emit('rooms:updated', roomManager.listRooms());
+  socket.emit('online:count', { onlineCount: roomManager.getOnlineCount() });
 
   // Re-sync if user is already in an active room
   const activeRoom = roomManager.getRoomForUser(userId);

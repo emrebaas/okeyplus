@@ -47,6 +47,7 @@ class RoomManager {
       this.userSockets.set(userId, new Set());
     }
     this.userSockets.get(userId).add(socketId);
+    this.broadcastOnlineCount();
 
     const roomId = this.userRoomMap.get(userId);
     if (roomId && this.rooms.has(roomId)) {
@@ -70,6 +71,7 @@ class RoomManager {
       set.delete(socketId);
       if (set.size === 0) {
         this.userSockets.delete(userId);
+        this.broadcastOnlineCount();
         const roomId = this.userRoomMap.get(userId);
         if (roomId && this.rooms.has(roomId)) {
           const room = this.rooms.get(roomId);
@@ -522,6 +524,14 @@ class RoomManager {
     for (const sid of sockets) {
       this.io.to(sid).emit('game:state', state);
     }
+  }
+
+  getOnlineCount() {
+    return this.userSockets.size;
+  }
+
+  broadcastOnlineCount() {
+    this.io.emit('online:count', { onlineCount: this.getOnlineCount() });
   }
 
   broadcastRoomList() {
