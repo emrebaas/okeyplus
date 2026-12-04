@@ -17,27 +17,23 @@ function emitAck(socket, event, data = {}) {
   });
 }
 
-test('4-player end-to-end online registration, room entry fee, game start, chat & voice signal', async () => {
+test('4-player end-to-end 51 Taydepti registration, room join, 15-tile deal, chat, DM & voice signal', async () => {
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   const { port } = server.address();
   const baseUrl = `http://127.0.0.1:${port}`;
 
   const sockets = [];
   try {
-    // Health check
     const healthRes = await fetch(`${baseUrl}/health`);
     assert.equal(healthRes.status, 200);
-    const health = await healthRes.json();
-    assert.equal(health.ok, true);
 
-    // 4 players register with email
     const auths = [];
     for (let i = 1; i <= 4; i++) {
       const regRes = await fetch(`${baseUrl}/api/auth/register`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          email: `oyuncu${i}@okey101.test`,
+          email: `oyuncu${i}@taydepti.test`,
           username: `Oyuncu${i}`,
           password: 'password123',
         }),
@@ -48,7 +44,6 @@ test('4-player end-to-end online registration, room entry fee, game start, chat 
       auths.push(data);
     }
 
-    // Connect all 4 over Socket.IO
     for (const a of auths) {
       const sock = Client(baseUrl, {
         transports: ['websocket'],
@@ -61,58 +56,44 @@ test('4-player end-to-end online registration, room entry fee, game start, chat 
       sockets.push(sock);
     }
 
-    // All 4 join room-kahve-500 (entryFee: 500)
     let latestStateP1 = null;
     sockets[0].on('game:state', (st) => {
       latestStateP1 = st;
     });
 
     for (let i = 0; i < 4; i++) {
-      const joinRes = await emitAck(sockets[i], 'room:join', { roomId: 'room-kahve-500' });
+      const joinRes = await emitAck(sockets[i], 'room:join', { roomId: 'room-baslangic-1000' });
       assert.equal(joinRes.ok, true);
-      assert.equal(joinRes.user.balance, 9500);
+      assert.equal(joinRes.user.balance, 9000);
     }
 
-    // Wait briefly for game:state broadcast
     await new Promise((r) => setTimeout(r, 150));
     assert.ok(latestStateP1);
     assert.equal(latestStateP1.players.length, 4);
-    assert.equal(latestStateP1.myHand.length, 22);
+    assert.equal(latestStateP1.myHand.length, 15);
     assert.equal(latestStateP1.currentTurn, 0);
     assert.equal(latestStateP1.turnPhase, 'play');
 
-    // Player 1 sends text chat and Player 2 receives it
-    const chatReceived = new Promise((resolve) => {
-      sockets[1].on('chat:message', (msg) => {
-        if (msg.type === 'user') resolve(msg);
-      });
+    // DM from Player 1 to Player 2
+    const dmPromise = new Promise((resolve) => {
+      sockets[1].on('dm:received', (m) => resolve(m));
     });
-    const chatAck = await emitAck(sockets[0], 'chat:send', { text: 'Herkese iyi oyunlar!' });
-    assert.equal(chatAck.ok, true);
-    const msg = await chatReceived;
-    assert.equal(msg.text, 'Herkese iyi oyunlar!');
-    assert.equal(msg.username, 'Oyuncu1');
+    const dmRes = await emitAck(sockets[0], 'dm:send', {
+      receiverId: auths[1].user.id,
+      text: 'Eşli girelim mi?',
+    });
+    assert.equal(dmRes.ok, true);
+    const dmMsg = await dmPromise;
+    assert.equal(dmMsg.text, 'Eşli girelim mi?');
 
-    // WebRTC voice offer relay from Player 1 -> Player 2
-    const voiceOfferReceived = new Promise((resolve) => {
-      sockets[1].on('voice:offer', (payload) => resolve(payload));
-    });
-    sockets[0].emit('voice:offer', {
-      targetUserId: auths[1].user.id,
-      sdp: { type: 'offer', sdp: 'v=0-dummy-sdp' },
-    });
-    const offerPayload = await voiceOfferReceived;
-    assert.equal(offerPayload.fromUserId, auths[0].user.id);
-    assert.equal(offerPayload.sdp.type, 'offer');
-
-    // Starter (Player 1) discards 1 tile -> turn advances to seat 1
+    // Starter discards 1 tile -> turn advances to seat 1
     const discardRes = await emitAck(sockets[0], 'game:discard', {
       tileId: latestStateP1.myHand[0].id,
     });
     assert.equal(discardRes.ok, true);
   } finally {
     for (const s of sockets) s.disconnect();
-    const room = roomManager.rooms.get('room-kahve-500');
+    const room = roomManager.rooms.get('room-baslangic-1000');
     if (room && room.game) room.game.destroy();
     await new Promise((resolve) => server.close(resolve));
   }

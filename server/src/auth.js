@@ -105,8 +105,47 @@ router.post('/daily-bonus', authMiddleware, (req, res) => {
     res.json({
       user: result.user,
       bonusAmount: result.bonusAmount,
-      message: `${result.bonusAmount} Jeton günlük destek bonusu eklendi!`,
+      day: result.day,
+      message: `${result.day}. Gün ödülü: +${result.bonusAmount} Çip hesabınıza eklendi!`,
     });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+router.post('/level-reward', authMiddleware, (req, res) => {
+  try {
+    const { level } = req.body || {};
+    const result = db.claimLevelReward(req.user.id, level);
+    res.json({
+      user: result.user,
+      rewardAmount: result.rewardAmount,
+      message: `Seviye ${level} ödülü: +${result.rewardAmount} Çip alındı!`,
+    });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+router.get('/shop', authMiddleware, (_req, res) => {
+  res.json({ items: db.SHOP_ITEMS });
+});
+
+router.post('/shop/buy', authMiddleware, (req, res) => {
+  try {
+    const { itemId } = req.body || {};
+    const user = db.buyShopItem(req.user.id, itemId);
+    res.json({ user, message: 'Ürün satın alındı ve kuşanıldı!' });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+router.post('/shop/equip', authMiddleware, (req, res) => {
+  try {
+    const { itemId } = req.body || {};
+    const user = db.equipShopItem(req.user.id, itemId);
+    res.json({ user, message: 'Görünüm güncellendi!' });
   } catch (err) {
     res.status(400).json({ error: err.message });
   }

@@ -5,7 +5,7 @@ const { Server } = require('socket.io');
 
 const db = require('./db');
 const { router: authRouter, authMiddleware, verifyTokenString } = require('./auth');
-const { RoomManager, KIRAATHANE_TREATS } = require('./rooms');
+const { RoomManager, KIRAATHANE_TREATS, EXPRESSIONS } = require('./rooms');
 
 const PORT = Number(process.env.PORT || 3001);
 
@@ -14,7 +14,7 @@ app.use(cors());
 app.use(express.json());
 
 app.get('/health', (_req, res) => {
-  res.json({ ok: true, service: 'okey101-server', timestamp: Date.now() });
+  res.json({ ok: true, service: 'taydepti51-server', timestamp: Date.now() });
 });
 
 app.use('/api/auth', authRouter);
@@ -41,7 +41,7 @@ app.get('/api/leaderboard', authMiddleware, (_req, res) => {
 });
 
 app.get('/api/treats', (_req, res) => {
-  res.json({ treats: KIRAATHANE_TREATS });
+  res.json({ treats: KIRAATHANE_TREATS, expressions: EXPRESSIONS });
 });
 
 app.get('/api/rooms', authMiddleware, (_req, res) => {
@@ -64,15 +64,74 @@ app.post('/api/auth/transfer', authMiddleware, (req, res) => {
     roomManager.notifyUserBalance(
       result.recipient.id,
       result.recipient.balance,
-      `${result.sender.username} size ${result.amount} Jeton gönderdi!`
+      `${result.sender.username} size ${result.amount} Çip gönderdi!`
     );
     res.json({
       user: result.sender,
-      message: `${result.recipient.username} oyuncusuna ${result.amount} Jeton gönderildi.`,
+      message: `${result.recipient.username} oyuncusuna ${result.amount} Çip gönderildi.`,
     });
   } catch (err) {
     res.status(400).json({ error: err.message });
   }
+});
+
+// --- Friends & Private Messages ---
+app.get('/api/friends', authMiddleware, (req, res) => {
+  const data = db.listFriendsAndRequests(req.user.id);
+  const enrichedFriends = data.friends.map((f) => {
+    const activeRoom = roomManager.getRoomForUser(f.id);
+    return {
+      ...f,
+      online: roomManager.isUserOnline(f.id),
+      roomId: activeRoom && activeRoom.status === 'waiting' ? activeRoom.id : null,
+      roomStatus: activeRoom ? activeRoom.status : null,
+    };
+  });
+  res.json({
+    friends: enrichedFriends,
+    incomingRequests: data.incomingRequests,
+  });
+});
+
+app.post('/api/friends/request', authMiddleware, (req, res) => {
+  try {
+    const { identifier } = req.body || {};
+    const result = db.sendFriendRequest(req.user.id, identifier);
+    roomManager.notifyUserEvent(result.target.id, 'friend:request', {
+      from: req.user,
+      status: result.status,
+    });
+    res.json({
+      status: result.status,
+      message:
+        result.status === 'accepted'
+          ? `${result.target.username} ile arkadaş oldunuz!`
+          : `${result.target.username} oyuncusuna arkadaşlık isteği gönderildi.`,
+    });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.post('/api/friends/respond', authMiddleware, (req, res) => {
+  try {
+    const { requesterId, accept } = req.body || {};
+    const result = db.respondFriendRequest(req.user.id, requesterId, accept);
+    res.json({
+      ...result,
+      message: result.accepted ? 'Arkadaşlık isteği kabul edildi.' : 'İstek reddedildi.',
+    });
+  } catch (err) {
+    res.status(400).json({ error: err.message });
+  }
+});
+
+app.get('/api/messages', authMiddleware, (req, res) => {
+  res.json({ conversations: db.getInboxSummary(req.user.id) });
+});
+
+app.get('/api/messages/:peerId', authMiddleware, (req, res) => {
+  res.json({ messages: db.getDirectMessages(req.user.id, req.params.peerId) });
 });
 
 // Socket.IO JWT Auth Middleware
@@ -103,7 +162,6 @@ io.on('connection', (socket) => {
   socket.emit('rooms:updated', roomManager.listRooms());
   socket.emit('online:count', { onlineCount: roomManager.getOnlineCount() });
 
-  // Re-sync if user is already in an active room
   const activeRoom = roomManager.getRoomForUser(userId);
   if (activeRoom) {
     socket.emit('room:snapshot', roomManager.serializeRoom(activeRoom));
@@ -124,6 +182,22 @@ io.on('connection', (socket) => {
       const joined = roomManager.joinRoom(userId, room.id, data?.password || null, data?.seat ?? null);
       if (typeof ack === 'function') {
         ack({ ok: true, room: roomManager.serializeRoom(joined.room), user: joined.user });
+      }
+    } catch (err) {
+      if (typeof ack === 'function') ack({ ok: false, error: err.message });
+    }
+  });
+
+  socket.on('room:quick_match', (prefs, ack) => {
+    try {
+      const { room, user } = roomManager.quickJoin(userId, prefs || {});
+      if (typeof ack === 'function') {
+        ack({
+          ok: true,
+          room: roomManager.serializeRoom(room),
+          user,
+          gameState: room.game ? room.game.getStateForUser(userId) : null,
+        });
       }
     } catch (err) {
       if (typeof ack === 'function') ack({ ok: false, error: err.message });
@@ -165,6 +239,15 @@ io.on('connection', (socket) => {
     }
   });
 
+  socket.on('room:expression', ({ emoji } = {}, ack) => {
+    try {
+      roomManager.sendExpression(userId, emoji);
+      if (typeof ack === 'function') ack({ ok: true });
+    } catch (err) {
+      if (typeof ack === 'function') ack({ ok: false, error: err.message });
+    }
+  });
+
   socket.on('room:fill_bots', ({ roomId } = {}, ack) => {
     try {
       roomManager.fillWithBotsAndStart(userId, roomId);
@@ -184,7 +267,7 @@ io.on('connection', (socket) => {
     }
   });
 
-  // --- Okey 101 Game Actions ---
+  // --- 51 Taydepti Game Actions ---
   const withGame = (ack, handler) => {
     const room = roomManager.getRoomForUser(userId);
     if (!room || !room.game) {
@@ -199,37 +282,16 @@ io.on('connection', (socket) => {
     }
   };
 
-  socket.on('game:draw_deck', (_data, ack) => {
-    withGame(ack, (game) => game.drawFromDeck(userId));
-  });
-
-  socket.on('game:take_discard', (_data, ack) => {
-    withGame(ack, (game) => game.takeDiscard(userId));
-  });
-
-  socket.on('game:return_discard', (_data, ack) => {
-    withGame(ack, (game) => game.returnDiscard(userId));
-  });
-
-  socket.on('game:open_hand', ({ mode, melds } = {}, ack) => {
-    withGame(ack, (game) => game.openHand(userId, mode, melds));
-  });
-
-  socket.on('game:add_melds', ({ melds } = {}, ack) => {
-    withGame(ack, (game) => game.addMelds(userId, melds));
-  });
-
-  socket.on('game:lay_off', ({ meldId, tileIds } = {}, ack) => {
-    withGame(ack, (game) => game.layOffTiles(userId, meldId, tileIds));
-  });
-
-  socket.on('game:swap_okey', ({ meldId, tileId } = {}, ack) => {
-    withGame(ack, (game) => game.swapOkeyFromMeld(userId, meldId, tileId));
-  });
-
-  socket.on('game:discard', ({ tileId } = {}, ack) => {
-    withGame(ack, (game) => game.discardTile(userId, tileId));
-  });
+  socket.on('game:draw_deck', (_data, ack) => withGame(ack, (g) => g.drawFromDeck(userId)));
+  socket.on('game:take_discard', (_data, ack) => withGame(ack, (g) => g.takeDiscard(userId)));
+  socket.on('game:return_discard', (_data, ack) => withGame(ack, (g) => g.undoTurnActions(userId)));
+  socket.on('game:undo_turn', (_data, ack) => withGame(ack, (g) => g.undoTurnActions(userId)));
+  socket.on('game:open_hand', ({ mode, melds } = {}, ack) => withGame(ack, (g) => g.openHand(userId, mode, melds)));
+  socket.on('game:add_melds', ({ melds } = {}, ack) => withGame(ack, (g) => g.addMelds(userId, melds)));
+  socket.on('game:lay_off', ({ meldId, tileIds } = {}, ack) => withGame(ack, (g) => g.layOffTiles(userId, meldId, tileIds)));
+  socket.on('game:auto_lay_off', (_data, ack) => withGame(ack, (g) => g.autoLayOffAll(userId)));
+  socket.on('game:swap_okey', ({ meldId, tileId } = {}, ack) => withGame(ack, (g) => g.swapOkeyFromMeld(userId, meldId, tileId)));
+  socket.on('game:discard', ({ tileId } = {}, ack) => withGame(ack, (g) => g.discardTile(userId, tileId)));
 
   // --- Text Chat ---
   socket.on('chat:send', ({ text, quick } = {}, ack) => {
@@ -241,19 +303,50 @@ io.on('connection', (socket) => {
     }
   });
 
+  // --- Direct Messages & Invites ---
+  socket.on('dm:send', ({ receiverId, text } = {}, ack) => {
+    try {
+      const msg = db.sendDirectMessage(userId, receiverId, text, 'dm', null);
+      const sender = db.findUserById(userId);
+      const payload = { ...msg, senderUsername: sender.username, senderAvatar: sender.avatar };
+      roomManager.notifyUserEvent(receiverId, 'dm:received', payload);
+      if (typeof ack === 'function') ack({ ok: true, message: payload });
+    } catch (err) {
+      if (typeof ack === 'function') ack({ ok: false, error: err.message });
+    }
+  });
+
+  socket.on('dm:invite', ({ receiverId, roomId } = {}, ack) => {
+    try {
+      const targetRoomId = roomId || roomManager.getRoomForUser(userId)?.id;
+      const room = roomManager.rooms.get(targetRoomId);
+      if (!room) throw new Error('Davet edilecek aktif bir masa bulunamadı.');
+      const sender = db.findUserById(userId);
+      const msg = db.sendDirectMessage(
+        userId,
+        receiverId,
+        `${sender.username} seni "${room.name}" masasına davet etti!`,
+        'invite',
+        room.id
+      );
+      const payload = { ...msg, senderUsername: sender.username, senderAvatar: sender.avatar, roomName: room.name };
+      roomManager.notifyUserEvent(receiverId, 'dm:received', payload);
+      if (typeof ack === 'function') ack({ ok: true, message: payload });
+    } catch (err) {
+      if (typeof ack === 'function') ack({ ok: false, error: err.message });
+    }
+  });
+
   // --- WebRTC Voice Chat Signaling ---
   socket.on('voice:state', (state = {}) => {
     roomManager.updateVoiceState(userId, state);
   });
-
   socket.on('voice:offer', ({ targetUserId, sdp } = {}) => {
     roomManager.relayVoiceSignal(userId, targetUserId, 'voice:offer', { sdp });
   });
-
   socket.on('voice:answer', ({ targetUserId, sdp } = {}) => {
     roomManager.relayVoiceSignal(userId, targetUserId, 'voice:answer', { sdp });
   });
-
   socket.on('voice:ice', ({ targetUserId, candidate } = {}) => {
     roomManager.relayVoiceSignal(userId, targetUserId, 'voice:ice', { candidate });
   });
@@ -274,13 +367,13 @@ io.on('connection', (socket) => {
       roomManager.notifyUserBalance(
         result.recipient.id,
         result.recipient.balance,
-        `${result.sender.username} size ${result.amount} Jeton gönderdi!`
+        `${result.sender.username} size ${result.amount} Çip gönderdi!`
       );
       if (typeof ack === 'function') {
         ack({
           ok: true,
           user: result.sender,
-          message: `${result.recipient.username} oyuncusuna ${result.amount} Jeton gönderildi.`,
+          message: `${result.recipient.username} oyuncusuna ${result.amount} Çip gönderildi.`,
         });
       }
     } catch (err) {
@@ -295,7 +388,7 @@ io.on('connection', (socket) => {
 
 if (require.main === module) {
   server.listen(PORT, '0.0.0.0', () => {
-    console.log(`Okey 101 Sunucusu http://0.0.0.0:${PORT} adresinde çalışıyor.`);
+    console.log(`51 Taydepti Okey Sunucusu http://0.0.0.0:${PORT} adresinde çalışıyor.`);
   });
 }
 

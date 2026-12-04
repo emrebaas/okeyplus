@@ -8,14 +8,15 @@ function validatePair(tiles, okeyDef) {
   const eff1 = getEffectiveTile(tiles[1], okeyDef);
 
   if (eff0.isWild && eff1.isWild) {
+    const pts = okeyDef && okeyDef.isCikMode ? 26 : (okeyDef?.number || 10) * 2;
     return {
       valid: true,
       type: 'pair',
-      points: okeyDef.number * 2,
+      points: pts,
       resolvedTiles: tiles.map((t) => ({
         ...t,
-        assignedColor: okeyDef.color,
-        assignedNumber: okeyDef.number,
+        assignedColor: okeyDef?.isCikMode ? 'red' : okeyDef.color,
+        assignedNumber: okeyDef?.isCikMode ? 13 : okeyDef.number,
       })),
     };
   }
@@ -63,7 +64,7 @@ function validateSet(tiles, okeyDef) {
   const nonWilds = mapped.filter((m) => !m.eff.isWild);
   const wilds = mapped.filter((m) => m.eff.isWild);
 
-  let targetNumber = okeyDef.number;
+  let targetNumber = okeyDef && !okeyDef.isCikMode ? okeyDef.number : 13;
   if (nonWilds.length > 0) {
     targetNumber = nonWilds[0].eff.number;
     for (const item of nonWilds) {
@@ -144,7 +145,7 @@ function validateRun(tiles, okeyDef) {
   const nonWilds = mapped.filter((m) => !m.eff.isWild);
   const wilds = mapped.filter((m) => m.eff.isWild);
 
-  let targetColor = okeyDef.color;
+  let targetColor = okeyDef && !okeyDef.isCikMode ? okeyDef.color : 'red';
   if (nonWilds.length > 0) {
     targetColor = nonWilds[0].eff.color;
     for (const item of nonWilds) {
@@ -238,7 +239,7 @@ function validateMeld(tiles, okeyDef, preferPair = false) {
   };
 }
 
-function validateOpenNormal(meldTileLists, okeyDef, minPoints = 101) {
+function validateOpenNormal(meldTileLists, okeyDef, minPoints = 51) {
   if (!Array.isArray(meldTileLists) || meldTileLists.length === 0) {
     return { valid: false, reason: 'Açmak için en az bir per göndermelisiniz.' };
   }
@@ -273,7 +274,7 @@ function validateOpenNormal(meldTileLists, okeyDef, minPoints = 101) {
   return { valid: true, mode: 'normal', totalPoints, melds: validatedMelds };
 }
 
-function validateOpenDoubles(pairLists, okeyDef, minPairs = 5) {
+function validateOpenDoubles(pairLists, okeyDef, minPairs = 4) {
   if (!Array.isArray(pairLists) || pairLists.length < minPairs) {
     return {
       valid: false,
@@ -304,6 +305,11 @@ function validateLayOff(tableMeld, addedTiles, okeyDef) {
     return { valid: false, reason: 'Açılmış çifte tek taş işlenemez.' };
   }
 
+  const prevPoints =
+    typeof tableMeld.points === 'number'
+      ? tableMeld.points
+      : (tableMeld.tiles || []).reduce((s, t) => s + (t.assignedNumber || t.number || 0), 0);
+
   const combined = [...tableMeld.tiles, ...addedTiles];
   const res = tableMeld.type === 'run'
     ? validateRun(combined, okeyDef)
@@ -313,11 +319,14 @@ function validateLayOff(tableMeld, addedTiles, okeyDef) {
     return { valid: false, reason: `Bu taş(lar) bu pere işlenemez: ${res.reason}` };
   }
 
-  return res;
+  return {
+    ...res,
+    addedPoints: Math.max(0, res.points - prevPoints),
+  };
 }
 
 function canTileLayOffToAnyMeld(tile, tableMelds, okeyDef) {
-  if (isRealOkey(tile, okeyDef)) return false; // Okey has its own Okey discard rule
+  if (isRealOkey(tile, okeyDef)) return false;
   for (const meld of tableMelds) {
     if (meld.type === 'pair') continue;
     const check = validateLayOff(meld, [tile], okeyDef);
@@ -328,29 +337,29 @@ function canTileLayOffToAnyMeld(tile, tableMelds, okeyDef) {
   return false;
 }
 
-function calculateHandPenalty(handTiles, openedMode, okeyDef, accumulatedPenalty = 0) {
+function calculateHandPenalty(handTiles, openedMode, okeyDef) {
+  if (!openedMode) {
+    // 51 Taydepti: El açamayan rakip direkt 500 puan ceza yer
+    return 500;
+  }
   if (!handTiles || handTiles.length === 0) return 0;
 
   let sum = 0;
   for (const tile of handTiles) {
     if (isRealOkey(tile, okeyDef)) {
-      sum += 101;
+      sum += 100;
     } else if (tile.isFalseJoker) {
-      sum += okeyDef.number;
+      sum += okeyDef && !okeyDef.isCikMode ? okeyDef.number : 100;
     } else {
       sum += tile.number;
     }
   }
 
-  if (!openedMode) {
-    return 202 + accumulatedPenalty;
-  }
-
   if (openedMode === 'doubles') {
-    return sum * 2 + accumulatedPenalty;
+    return sum * 2;
   }
 
-  return sum + accumulatedPenalty;
+  return sum;
 }
 
 module.exports = {

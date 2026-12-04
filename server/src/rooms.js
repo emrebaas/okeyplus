@@ -3,13 +3,18 @@ const db = require('./db');
 const { Okey101Game } = require('./okey101/gameEngine');
 
 const KIRAATHANE_TREATS = [
-  { id: 'tea', name: 'Tavşan Kanı Çay', emoji: '☕', price: 25 },
-  { id: 'oralet', name: 'Portakallı Oralet', emoji: '🧃', price: 40 },
-  { id: 'coffee', name: 'Orta Türk Kahvesi', emoji: '🫖', price: 50 },
-  { id: 'toast', name: 'Kaşarlı Tost', emoji: '🥪', price: 100 },
-  { id: 'kunefe', name: 'Sıcak Künefe', emoji: '🍮', price: 250 },
-  { id: 'hookah', name: 'Özel Nargile', emoji: '💨', price: 500 },
+  { id: 'tea', name: 'Tavşan Kanı Çay', emoji: '☕', price: 25, category: 'İçecekler' },
+  { id: 'oralet', name: 'Oralet', emoji: '🧃', price: 40, category: 'İçecekler' },
+  { id: 'coffee', name: 'Türk Kahvesi', emoji: '🫖', price: 50, category: 'İçecekler' },
+  { id: 'toast', name: 'Kaşarlı Tost', emoji: '🥪', price: 100, category: 'İçecekler' },
+  { id: 'kunefe', name: 'Sıcak Künefe', emoji: '🍮', price: 250, category: 'İçecekler' },
+  { id: 'rose', name: 'Gül', emoji: '🌹', price: 150, category: 'Hediyeler' },
+  { id: 'heart', name: 'Kalp', emoji: '❤️', price: 200, category: 'Hediyeler' },
+  { id: 'chocolate', name: 'Çikolata', emoji: '🍫', price: 300, category: 'Hediyeler' },
+  { id: 'bear', name: 'Pelüş Ayı', emoji: '🧸', price: 500, category: 'Hediyeler' },
 ];
+
+const EXPRESSIONS = ['😂', '👏', '🔥', '😎', '❤️', '😭', '🤔', '👑'];
 
 class RoomManager {
   constructor(io) {
@@ -22,29 +27,42 @@ class RoomManager {
 
   _seedDefaultRooms() {
     const presets = [
-      { id: 'room-kahve-500', name: 'Acemi Kahvehane', entryFee: 500, roundsTotal: 1, katlamali: false, permanent: true },
-      { id: 'room-usta-1000', name: 'Usta Salonu', entryFee: 1000, roundsTotal: 1, katlamali: true, permanent: true },
-      { id: 'room-vip-2500', name: 'VIP Kulüp', entryFee: 2500, roundsTotal: 3, katlamali: true, permanent: true },
-      { id: 'room-kral-5000', name: 'Kral Masası', entryFee: 5000, roundsTotal: 3, katlamali: true, permanent: true },
+      { id: 'room-baslangic-1000', name: 'Başlangıç Masası', entryFee: 1000, roundsTotal: 1, gameType: 'tek', yardimli: true, katlamali: false, permanent: true },
+      { id: 'room-usak-esli-1500', name: 'Uşak Eşli (Cik)', entryFee: 1500, roundsTotal: 5, gameType: 'esli', yardimli: true, katlamali: false, permanent: true },
+      { id: 'room-usta-tek-2500', name: 'Taydepti Rekabet', entryFee: 2500, roundsTotal: 3, gameType: 'tek', yardimli: false, katlamali: true, permanent: true },
+      { id: 'room-efsaneler-5000', name: 'Efsaneler Eşli', entryFee: 5000, roundsTotal: 5, gameType: 'esli', yardimli: true, katlamali: true, permanent: true },
     ];
     for (const p of presets) {
       this.rooms.set(p.id, this._createRoomObject(p));
     }
   }
 
-  _createRoomObject({ id, name, entryFee, roundsTotal = 1, katlamali = false, password = null, hostUserId = null, permanent = false }) {
+  _createRoomObject({
+    id,
+    name,
+    entryFee,
+    roundsTotal = 1,
+    gameType = 'tek',
+    yardimli = true,
+    katlamali = false,
+    password = null,
+    hostUserId = null,
+    permanent = false,
+  }) {
     return {
       id: id || `room-${uuidv4().slice(0, 8)}`,
       name,
       entryFee: Number(entryFee),
       roundsTotal: Number(roundsTotal),
+      gameType: gameType === 'esli' ? 'esli' : 'tek',
+      yardimli: Boolean(yardimli),
       katlamali: Boolean(katlamali),
       password: password || null,
       hostUserId,
       permanent,
       status: 'waiting', // 'waiting' | 'playing' | 'finished'
       pot: 0,
-      seats: [null, null, null, null], // { userId, username, avatar, isBot, paidFee, connected, micEnabled, speaking }
+      seats: [null, null, null, null],
       chatHistory: [],
       game: null,
       createdAt: Date.now(),
@@ -95,12 +113,18 @@ class RoomManager {
     }
   }
 
+  isUserOnline(userId) {
+    return this.userSockets.has(userId) && this.userSockets.get(userId).size > 0;
+  }
+
   listRooms() {
     return Array.from(this.rooms.values()).map((r) => ({
       id: r.id,
       name: r.name,
       entryFee: r.entryFee,
       roundsTotal: r.roundsTotal,
+      gameType: r.gameType,
+      yardimli: r.yardimli,
       katlamali: r.katlamali,
       hasPassword: Boolean(r.password),
       status: r.status,
@@ -114,6 +138,7 @@ class RoomManager {
               userId: s.userId,
               username: s.username,
               avatar: s.avatar,
+              frame: s.frame || 'classic',
               level: s.level || 1,
               isBot: s.isBot,
             }
@@ -122,20 +147,22 @@ class RoomManager {
     }));
   }
 
-  createRoom(user, { name, entryFee, roundsTotal = 1, katlamali = false, password = null }) {
+  createRoom(user, { name, entryFee, roundsTotal = 1, gameType = 'tek', yardimli = true, katlamali = false, password = null }) {
     if (!name || String(name).trim().length < 2) {
       throw new Error('Oda adı en az 2 karakter olmalıdır.');
     }
     const fee = Number(entryFee);
     if (!Number.isFinite(fee) || fee < 100 || fee > 100000) {
-      throw new Error('Giriş ücreti 100 ile 100.000 Jeton arasında olmalıdır.');
+      throw new Error('Giriş ücreti 100 ile 100.000 çip arasında olmalıdır.');
     }
-    const rounds = Number(roundsTotal) === 3 ? 3 : 1;
+    const rounds = [1, 2, 3, 5, 9].includes(Number(roundsTotal)) ? Number(roundsTotal) : 1;
 
     const room = this._createRoomObject({
       name: String(name).trim().slice(0, 32),
       entryFee: Math.floor(fee),
       roundsTotal: rounds,
+      gameType: gameType === 'esli' ? 'esli' : 'tek',
+      yardimli: yardimli !== false,
       katlamali: Boolean(katlamali),
       password: password ? String(password).trim() : null,
       hostUserId: user.id,
@@ -147,11 +174,47 @@ class RoomManager {
     return room;
   }
 
+  quickJoin(userId, prefs = {}) {
+    const user = db.findUserById(userId);
+    if (!user) throw new Error('Kullanıcı bulunamadı.');
+
+    const candidates = Array.from(this.rooms.values()).filter((r) => {
+      if (r.status !== 'waiting' || r.hasPassword) return false;
+      if (r.seats.filter(Boolean).length >= 4) return false;
+      if (user.balance < r.entryFee) return false;
+      if (prefs.gameType && prefs.gameType !== 'any' && r.gameType !== prefs.gameType) return false;
+      if (prefs.roundsTotal && prefs.roundsTotal !== 'any' && r.roundsTotal !== Number(prefs.roundsTotal)) return false;
+      if (typeof prefs.yardimli === 'boolean' && r.yardimli !== prefs.yardimli) return false;
+      if (typeof prefs.katlamali === 'boolean' && r.katlamali !== prefs.katlamali) return false;
+      return true;
+    });
+
+    // Prefer rooms with the most players already waiting
+    candidates.sort((a, b) => b.seats.filter(Boolean).length - a.seats.filter(Boolean).length);
+    if (candidates.length > 0) {
+      return this.joinRoom(userId, candidates[0].id);
+    }
+
+    const rounds = prefs.roundsTotal && prefs.roundsTotal !== 'any' ? Number(prefs.roundsTotal) : 1;
+    const fee = Math.min(1000, user.balance);
+    if (fee < 100) {
+      throw new Error('Hızlı maç için en az 100 çip gerekiyor. Günlük ödülü toplayın!');
+    }
+    const created = this.createRoom(user, {
+      name: `${user.username} Masası`,
+      entryFee: fee >= 500 ? 500 : 100,
+      roundsTotal: rounds,
+      gameType: prefs.gameType && prefs.gameType !== 'any' ? prefs.gameType : 'tek',
+      yardimli: typeof prefs.yardimli === 'boolean' ? prefs.yardimli : true,
+      katlamali: typeof prefs.katlamali === 'boolean' ? prefs.katlamali : false,
+    });
+    return this.joinRoom(userId, created.id);
+  }
+
   joinRoom(userId, roomId, password = null, preferredSeat = null) {
     const room = this.rooms.get(roomId);
     if (!room) throw new Error('Oda bulunamadı.');
 
-    // If already in this room, just reconnect
     const existingSeat = room.seats.find((s) => s && s.userId === userId);
     if (existingSeat) {
       existingSeat.connected = true;
@@ -206,7 +269,9 @@ class RoomManager {
       userId: updatedUser.id,
       username: updatedUser.username,
       avatar: updatedUser.avatar || `preset:${targetIdx}`,
+      frame: updatedUser.equippedFrame || 'classic',
       level: updatedUser.level || 1,
+      balance: updatedUser.balance,
       isBot: false,
       paidFee: room.entryFee,
       connected: true,
@@ -220,11 +285,10 @@ class RoomManager {
     this.userRoomMap.set(userId, room.id);
 
     this._joinUserSocketsToRoom(userId, room.id);
-    this._pushSystemChat(room, `${updatedUser.username} masaya oturdu (${room.entryFee} Altın ödendi).`);
+    this._pushSystemChat(room, `${updatedUser.username} masaya oturdu (${room.entryFee} Çip).`);
     this.emitRoomSnapshot(room);
     this.broadcastRoomList();
 
-    // Auto-start when 4 real players are seated!
     if (room.seats.every(Boolean)) {
       this._startGame(room);
     }
@@ -275,6 +339,9 @@ class RoomManager {
           userId: `bot-${room.id}-${i}`,
           username: botNames[botIdx++ % botNames.length],
           avatar: `preset:${(i + 4) % 12}`,
+          frame: 'classic',
+          level: 1 + (i % 3),
+          balance: 15000 + i * 5000,
           isBot: true,
           paidFee: room.entryFee,
           connected: true,
@@ -300,7 +367,6 @@ class RoomManager {
     let updatedUser = db.findUserById(userId);
 
     if (room.status === 'waiting') {
-      // Refund entry fee if game has not started yet
       if (seatObj.paidFee > 0 && !seatObj.isBot) {
         updatedUser = db.creditBalance(
           userId,
@@ -330,7 +396,6 @@ class RoomManager {
       return updatedUser;
     }
 
-    // If game is finished or playing, remove user map only if finished
     if (room.status === 'finished') {
       room.seats[seatIdx] = null;
       this.userRoomMap.delete(userId);
@@ -350,6 +415,8 @@ class RoomManager {
       players: room.seats,
       roundsTotal: room.roundsTotal,
       katlamali: room.katlamali,
+      yardimli: room.yardimli,
+      gameType: room.gameType,
       onStateChange: () => {
         this.emitGameStateToRoom(room);
       },
@@ -367,19 +434,20 @@ class RoomManager {
 
   _handleMatchEnd(room, summary) {
     room.status = 'finished';
-    const winnerId = summary.matchWinner.userId;
+    const winningSeats = summary.matchWinner?.winningSeats || [summary.matchWinner?.seat];
     const pot = room.pot;
     const isOkeyFinish = summary.finishReason === 'okey_finish';
+    const perWinnerShare = winningSeats.length > 0 ? Math.floor(pot / winningSeats.length) : pot;
 
     const updatedBalances = {};
     const updatedUsers = {};
     for (const s of room.seats) {
       if (!s || s.isBot) continue;
-      const isWinner = s.userId === winnerId;
+      const isWinner = winningSeats.includes(s.seat);
       const xpEarned = isWinner ? (isOkeyFinish ? 160 : 120) : 35;
       let latestUser = db.recordMatchResult(s.userId, isWinner, xpEarned);
-      if (isWinner && pot > 0) {
-        latestUser = db.creditBalance(s.userId, pot, 'room_win', `${room.name} masa kazancı`);
+      if (isWinner && perWinnerShare > 0) {
+        latestUser = db.creditBalance(s.userId, perWinnerShare, 'room_win', `${room.name} masa kazancı`);
       }
       updatedBalances[s.userId] = latestUser.balance;
       updatedUsers[s.userId] = latestUser;
@@ -397,7 +465,6 @@ class RoomManager {
     this.emitRoomSnapshot(room);
     this.broadcastRoomList();
 
-    // Reset room after 10 seconds so permanent lobbies become available again
     setTimeout(() => {
       if (!this.rooms.has(room.id)) return;
       if (room.game) {
@@ -445,6 +512,22 @@ class RoomManager {
     room.chatHistory.push(msg);
     if (room.chatHistory.length > 60) room.chatHistory.shift();
     this.io.to(room.id).emit('chat:message', msg);
+  }
+
+  sendExpression(userId, emoji) {
+    const room = this.getRoomForUser(userId);
+    if (!room) throw new Error('Bir masada değilsiniz.');
+    const seat = room.seats.find((s) => s && s.userId === userId);
+    if (!seat) throw new Error('Bu masada oturmuyorsunuz.');
+    const clean = EXPRESSIONS.includes(emoji) ? emoji : EXPRESSIONS[0];
+    this.io.to(room.id).emit('room:expression', {
+      id: uuidv4(),
+      senderId: userId,
+      username: seat.username,
+      seat: seat.seat,
+      emoji: clean,
+      timestamp: Date.now(),
+    });
   }
 
   updateVoiceState(userId, { micEnabled, speaking }) {
@@ -528,13 +611,13 @@ class RoomManager {
     }
 
     const treat = KIRAATHANE_TREATS.find((t) => t.id === treatId);
-    if (!treat) throw new Error('Geçersiz ikram seçimi.');
+    if (!treat) throw new Error('Geçersiz hediye/ikram seçimi.');
 
     let updatedSender = db.deductBalance(
       fromUserId,
       treat.price,
       'treat_sent',
-      `${targetSeat.username} oyuncusuna ${treat.name} ikramı`
+      `${targetSeat.username} oyuncusuna ${treat.name} hediyesi`
     );
     updatedSender = db.addXp(fromUserId, 5) || updatedSender;
 
@@ -552,7 +635,7 @@ class RoomManager {
     this.io.to(room.id).emit('room:treat', eventPayload);
     this._pushSystemChat(
       room,
-      `${senderSeat.username}, ${targetSeat.username} oyuncusuna ${treat.emoji} ${treat.name} ısmarladı!`
+      `${senderSeat.username}, ${targetSeat.username} oyuncusuna ${treat.emoji} ${treat.name} gönderdi!`
     );
     return { sender: updatedSender, treatEvent: eventPayload };
   }
@@ -563,6 +646,8 @@ class RoomManager {
       name: room.name,
       entryFee: room.entryFee,
       roundsTotal: room.roundsTotal,
+      gameType: room.gameType,
+      yardimli: room.yardimli,
       katlamali: room.katlamali,
       status: room.status,
       pot: room.pot,
@@ -574,7 +659,9 @@ class RoomManager {
               userId: s.userId,
               username: s.username,
               avatar: s.avatar || `preset:${idx}`,
+              frame: s.frame || 'classic',
               level: s.level || 1,
+              balance: s.balance ?? 10000,
               isBot: s.isBot,
               connected: s.connected,
               micEnabled: s.micEnabled,
@@ -591,6 +678,14 @@ class RoomManager {
     if (!sockets) return;
     for (const sid of sockets) {
       this.io.to(sid).emit('user:balance_updated', { balance, message });
+    }
+  }
+
+  notifyUserEvent(userId, eventName, payload) {
+    const sockets = this.userSockets.get(userId);
+    if (!sockets) return;
+    for (const sid of sockets) {
+      this.io.to(sid).emit(eventName, payload);
     }
   }
 
@@ -638,4 +733,4 @@ class RoomManager {
   }
 }
 
-module.exports = { RoomManager, KIRAATHANE_TREATS };
+module.exports = { RoomManager, KIRAATHANE_TREATS, EXPRESSIONS };

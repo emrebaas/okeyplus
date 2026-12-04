@@ -43,26 +43,57 @@ function shuffle(arr) {
   return copy;
 }
 
-function pickIndicatorAndOkey(deck) {
+function pickIndicatorAndOkey(deck, isCikRound = false) {
   const idx = deck.findIndex((t) => !t.isFalseJoker);
   if (idx === -1) {
     throw new Error('Destede gösterge taşı bulunamadı.');
   }
   const [indicator] = deck.splice(idx, 1);
+
+  if (isCikRound) {
+    // Cik Eli: Gösterge kapalıdır, yalnızca Sahte Okeyler wild okey yerine geçer.
+    return {
+      indicator: null,
+      hiddenIndicator: indicator,
+      okeyDef: { color: 'joker', number: 0, isCikMode: true },
+      remainingDeck: deck,
+    };
+  }
+
   const okeyNumber = indicator.number === 13 ? 1 : indicator.number + 1;
   const okeyDef = {
     color: indicator.color,
     number: okeyNumber,
+    isCikMode: false,
   };
-  return { indicator, okeyDef, remainingDeck: deck };
+  return { indicator, hiddenIndicator: null, okeyDef, remainingDeck: deck };
 }
 
 function isRealOkey(tile, okeyDef) {
-  if (!tile || tile.isFalseJoker) return false;
+  if (!tile || !okeyDef) return false;
+  if (okeyDef.isCikMode) {
+    return Boolean(tile.isFalseJoker);
+  }
+  if (tile.isFalseJoker) return false;
   return tile.color === okeyDef.color && tile.number === okeyDef.number;
 }
 
 function getEffectiveTile(tile, okeyDef) {
+  if (okeyDef && okeyDef.isCikMode) {
+    if (tile.isFalseJoker) {
+      return {
+        color: 'joker',
+        number: 0,
+        isWild: true,
+      };
+    }
+    return {
+      color: tile.color,
+      number: tile.number,
+      isWild: false,
+    };
+  }
+
   if (tile.isFalseJoker) {
     return {
       color: okeyDef.color,

@@ -5,48 +5,66 @@ const {
   validateOpenDoubles,
   validateMeld,
   validateLayOff,
-  canTileLayOffToAnyMeld,
   calculateHandPenalty,
 } = require('./rules');
 
 class Okey101Game {
-  constructor({ roomId, players, roundsTotal = 1, katlamali = false, onStateChange, onMatchEnd, onSystemChat }) {
+  constructor({
+    roomId,
+    players,
+    roundsTotal = 1,
+    katlamali = false,
+    yardimli = true,
+    gameType = 'tek',
+    onStateChange,
+    onMatchEnd,
+    onSystemChat,
+  }) {
     this.roomId = roomId;
-    this.roundsTotal = roundsTotal;
+    this.roundsTotal = Number(roundsTotal) || 1;
     this.katlamali = Boolean(katlamali);
+    this.yardimli = Boolean(yardimli);
+    this.gameType = gameType === 'esli' ? 'esli' : 'tek';
     this.currentRound = 0;
     this.onStateChange = onStateChange;
     this.onMatchEnd = onMatchEnd;
     this.onSystemChat = onSystemChat;
 
-    // 4 seats (0..3)
+    // 4 seats (0..3) — in 'esli' mode, Team A = seats 0 & 2, Team B = seats 1 & 3
     this.players = players.map((p, idx) => ({
       seat: idx,
       userId: p.userId,
       username: p.username,
       avatar: p.avatar || `preset:${idx}`,
+      frame: p.frame || 'classic',
       level: p.level || 1,
+      balance: p.balance ?? 10000,
       isBot: Boolean(p.isBot),
       totalScore: 0,
       hand: [],
       openedMode: null, // null | 'normal' | 'doubles'
-      penalties: 0,
+      openedThisTurn: false,
+      layOffPenalties: 0,
+      extraPenalties: 0,
       hasTakenDiscardThisTurn: false,
       takenDiscardTile: null,
       takenFromSeat: null,
+      turnAddedMeldIds: [],
     }));
 
     this.deck = [];
     this.indicator = null;
     this.okeyDef = null;
-    this.minOpenPoints = 101;
-    this.minOpenPairs = 5;
-    this.discards = [[], [], [], []]; // discard pile per seat
-    this.tableMelds = []; // { id, ownerSeat, ownerName, type: 'run'|'set'|'pair', tiles: [...] }
+    this.isCikRound = false;
+    this.minOpenPoints = 51;
+    this.minOpenPairs = 4;
+    this.discards = [[], [], [], []];
+    this.tableMelds = [];
     this.currentTurn = 0;
-    this.turnPhase = 'play'; // 'draw' | 'play' | 'round_over' | 'match_over'
+    this.turnPhase = 'play';
     this.starterSeat = 0;
     this.lastRoundSummary = null;
+    this.lastPenaltyEvent = null;
     this.turnDeadline = null;
     this.turnTimer = null;
     this.botTimer = null;
@@ -61,52 +79,70 @@ class Okey101Game {
     if (this.botTimer) clearTimeout(this.botTimer);
   }
 
+  _isSelfOrPartner(seatA, seatB) {
+    if (seatA === seatB) return true;
+    if (this.gameType === 'esli') {
+      return (seatA + 2) % 4 === seatB;
+    }
+    return false;
+  }
+
   startNewRound() {
     if (this.destroyed) return;
     this.currentRound += 1;
     this.starterSeat = (this.currentRound - 1) % 4;
+    // 5 ve daha uzun elli masalarda 1, 5, 9, 13... eller Cik Elidir!
+    this.isCikRound = this.roundsTotal >= 5 && (this.currentRound - 1) % 4 === 0;
 
     const rawDeck = shuffle(createDeck());
-    const { indicator, okeyDef, remainingDeck } = pickIndicatorAndOkey(rawDeck);
+    const { indicator, okeyDef, remainingDeck } = pickIndicatorAndOkey(rawDeck, this.isCikRound);
     this.indicator = indicator;
     this.okeyDef = okeyDef;
     this.deck = remainingDeck;
     this.discards = [[], [], [], []];
     this.tableMelds = [];
     this.lastRoundSummary = null;
-    this.minOpenPoints = 101;
-    this.minOpenPairs = 5;
+    this.lastPenaltyEvent = null;
+    this.minOpenPoints = 51;
+    this.minOpenPairs = 4;
 
     for (let i = 0; i < 4; i++) {
       const p = this.players[i];
-      const count = i === this.starterSeat ? 22 : 21;
+      // 51 Taydepti: Elde 14 taş, başlatan 15 taş ile başlar!
+      const count = i === this.starterSeat ? 15 : 14;
       p.hand = this.deck.splice(0, count);
       p.openedMode = null;
-      p.penalties = 0;
+      p.openedThisTurn = false;
+      p.layOffPenalties = 0;
+      p.extraPenalties = 0;
       p.hasTakenDiscardThisTurn = false;
       p.takenDiscardTile = null;
       p.takenFromSeat = null;
+      p.turnAddedMeldIds = [];
     }
 
     this.currentTurn = this.starterSeat;
     this.turnPhase = 'play';
     this._scheduleTurn();
+
+    const cikText = this.isCikRound
+      ? '🔥 BONUS EL: CİK ELİ (×2)! Gösterge kapalı, Sahte Okeyler okeydir!'
+      : `Gösterge: ${this._tileLabel(this.indicator)}, Okey: ${this._tileLabel(this.okeyDef)}`;
     this._emitSystemChat(
-      `El ${this.currentRound}/${this.roundsTotal} başladı! Gösterge: ${this._tileLabel(this.indicator)}, Okey: ${this._tileLabel(this.okeyDef)}. İlk sıra ${this.players[this.currentTurn].username}.`
+      `El ${this.currentRound}/${this.roundsTotal} başladı! ${cikText}. İlk sıra ${this.players[this.currentTurn].username}.`
     );
     this._notifyState();
   }
 
   _tileLabel(tile) {
+    if (!tile) return 'Kapalı';
     const names = { red: 'Kırmızı', blue: 'Mavi', black: 'Siyah', yellow: 'Sarı', joker: 'Sahte Okey' };
     if (tile.isFalseJoker) return 'Sahte Okey';
     return `${names[tile.color] || tile.color} ${tile.number}`;
   }
 
   _emitSystemChat(text) {
-    if (this.onSystemChat) {
-      this.onSystemChat(text);
-    }
+    if (this.onSystemChat) this.onSystemChat(text);
   }
 
   _notifyState() {
@@ -148,9 +184,8 @@ class Okey101Game {
       if (!drawRes.ok) return;
     }
 
-    // If player took discard without opening, return it first
     if (player.hasTakenDiscardThisTurn && player.takenDiscardTile) {
-      this.returnDiscard(player.userId, true);
+      this.undoTurnActions(player.userId, true);
       if (this.turnPhase === 'draw') {
         const drawRes = this.drawFromDeck(player.userId, true);
         if (!drawRes.ok) return;
@@ -158,7 +193,6 @@ class Okey101Game {
     }
 
     if (this.turnPhase === 'play' && player.hand.length > 0) {
-      // Avoid discarding real Okey if possible
       const nonOkey = player.hand.find((t) => !isRealOkey(t, this.okeyDef)) || player.hand[player.hand.length - 1];
       this.discardTile(player.userId, nonOkey.id);
     } else {
@@ -179,7 +213,6 @@ class Okey101Game {
         }
       }
 
-      // Simple bot: try to find valid sets/runs to open if >= minOpenPoints, or lay off if already opened
       if (!player.openedMode) {
         const candidateMelds = this._findGreedyMelds(player.hand);
         const totalPts = candidateMelds.reduce((s, m) => s + m.points, 0);
@@ -194,18 +227,7 @@ class Okey101Game {
           );
         }
       } else if (player.openedMode === 'normal') {
-        for (const tile of [...player.hand]) {
-          if (player.hand.length <= 1) break;
-          if (isRealOkey(tile, this.okeyDef)) continue;
-          for (const meld of this.tableMelds) {
-            if (meld.type === 'pair') continue;
-            const check = validateLayOff(meld, [tile], this.okeyDef);
-            if (check.valid) {
-              this.layOffTiles(player.userId, meld.id, [tile.id]);
-              break;
-            }
-          }
-        }
+        this.autoLayOffAll(player.userId, true);
       }
 
       if (this.turnPhase === 'play' && this.currentTurn === seat && player.hand.length > 0) {
@@ -213,9 +235,6 @@ class Okey101Game {
           const aOkey = isRealOkey(a, this.okeyDef) ? 1 : 0;
           const bOkey = isRealOkey(b, this.okeyDef) ? 1 : 0;
           if (aOkey !== bOkey) return aOkey - bOkey;
-          const aPlay = canTileLayOffToAnyMeld(a, this.tableMelds, this.okeyDef) ? 1 : 0;
-          const bPlay = canTileLayOffToAnyMeld(b, this.tableMelds, this.okeyDef) ? 1 : 0;
-          if (aPlay !== bPlay) return aPlay - bPlay;
           return b.number - a.number;
         });
         this.discardTile(player.userId, sorted[0].id);
@@ -230,13 +249,11 @@ class Okey101Game {
     const usedIds = new Set();
     const found = [];
 
-    // Find runs per color
     for (const color of ['red', 'blue', 'black', 'yellow']) {
       const ofColor = hand
         .filter((t) => !usedIds.has(t.id) && !t.isFalseJoker && !isRealOkey(t, this.okeyDef) && t.color === color)
         .sort((a, b) => a.number - b.number);
 
-      // Deduplicate by number
       const byNum = new Map();
       for (const t of ofColor) {
         if (!byNum.has(t.number)) byNum.set(t.number, t);
@@ -262,7 +279,6 @@ class Okey101Game {
       }
     }
 
-    // Find sets per number
     for (let n = 13; n >= 1; n--) {
       const candidates = [];
       for (const color of ['red', 'blue', 'black', 'yellow']) {
@@ -291,7 +307,7 @@ class Okey101Game {
       return { error: 'Sıra sizde değil.' };
     }
     if (expectedPhase && this.turnPhase !== expectedPhase) {
-      return { error: expectedPhase === 'draw' ? 'Önce yerden veya soldan taş çekmelisiniz.' : 'Şu an taş atma/oynama aşamasındasınız.' };
+      return { error: expectedPhase === 'draw' ? 'Önce desteden veya soldan taş çekmelisiniz.' : 'Şu an taş atma/oynama aşamasındasınız.' };
     }
     return { player };
   }
@@ -311,6 +327,8 @@ class Okey101Game {
     player.hasTakenDiscardThisTurn = false;
     player.takenDiscardTile = null;
     player.takenFromSeat = null;
+    player.openedThisTurn = false;
+    player.turnAddedMeldIds = [];
     this.turnPhase = 'play';
 
     if (!silent) this._notifyState();
@@ -333,33 +351,70 @@ class Okey101Game {
     player.hasTakenDiscardThisTurn = true;
     player.takenDiscardTile = tile;
     player.takenFromSeat = leftSeat;
+    player.openedThisTurn = false;
+    player.turnAddedMeldIds = [];
     this.turnPhase = 'play';
 
-    this._emitSystemChat(`${player.username} yandan ${this._tileLabel(tile)} taşını aldı (El açması gerekir).`);
+    this._emitSystemChat(`${player.username} yandan ${this._tileLabel(tile)} taşını aldı.`);
     this._notifyState();
     return { ok: true, tile };
   }
 
   returnDiscard(userId, silent = false) {
+    return this.undoTurnActions(userId, silent);
+  }
+
+  undoTurnActions(userId, silent = false) {
     const check = this._requireTurn(userId, 'play');
     if (check.error) return { ok: false, error: check.error };
     const { player } = check;
 
-    if (!player.hasTakenDiscardThisTurn || !player.takenDiscardTile) {
-      return { ok: false, error: 'Geri bırakılacak yan taş yok.' };
+    let changed = false;
+
+    // Pull back any melds opened/added during THIS turn
+    if (player.turnAddedMeldIds && player.turnAddedMeldIds.length > 0) {
+      const idSet = new Set(player.turnAddedMeldIds);
+      const remainingMelds = [];
+      for (const m of this.tableMelds) {
+        if (idSet.has(m.id)) {
+          for (const t of m.tiles) {
+            player.hand.push({
+              id: t.id,
+              color: t.color,
+              number: t.number,
+              isFalseJoker: t.isFalseJoker,
+            });
+          }
+          changed = true;
+        } else {
+          remainingMelds.push(m);
+        }
+      }
+      this.tableMelds = remainingMelds;
+      player.turnAddedMeldIds = [];
+      if (player.openedThisTurn) {
+        player.openedMode = null;
+        player.openedThisTurn = false;
+      }
     }
 
-    const idx = player.hand.findIndex((t) => t.id === player.takenDiscardTile.id);
-    if (idx === -1) {
-      return { ok: false, error: 'Aldığınız taşı zaten masaya açtınız, geri bırakamazsınız.' };
+    // Return taken discard back to left player's pile so player can draw from deck
+    if (player.hasTakenDiscardThisTurn && player.takenDiscardTile) {
+      const idx = player.hand.findIndex((t) => t.id === player.takenDiscardTile.id);
+      if (idx !== -1) {
+        const [tile] = player.hand.splice(idx, 1);
+        this.discards[player.takenFromSeat].push(tile);
+        player.hasTakenDiscardThisTurn = false;
+        player.takenDiscardTile = null;
+        player.takenFromSeat = null;
+        this.turnPhase = 'draw';
+        changed = true;
+      }
     }
 
-    const [tile] = player.hand.splice(idx, 1);
-    this.discards[player.takenFromSeat].push(tile);
-    player.hasTakenDiscardThisTurn = false;
-    player.takenDiscardTile = null;
-    player.takenFromSeat = null;
-    this.turnPhase = 'draw';
+    if (!changed) {
+      return { ok: false, error: 'Bu turda geri alınacak açılış veya yan taş yok.' };
+    }
 
     if (!silent) this._notifyState();
     return { ok: true };
@@ -371,7 +426,7 @@ class Okey101Game {
     const { player } = check;
 
     if (player.openedMode) {
-      return { ok: false, error: 'Elinizi zaten açtınız. Yeni per eklemek için "Per Ekle" kullanın.' };
+      return { ok: false, error: 'Elinizi zaten açtınız. Yeni per eklemek için "Seri/Per Ekle" kullanın.' };
     }
 
     if (!Array.isArray(meldIdGroups) || meldIdGroups.length === 0) {
@@ -404,11 +459,6 @@ class Okey101Game {
       }
     }
 
-    const remainingCount = player.hand.length - seenIds.size;
-    if (remainingCount < 0) {
-      return { ok: false, error: 'Geçersiz taş sayısı.' };
-    }
-
     const validation =
       mode === 'doubles'
         ? validateOpenDoubles(tileGroups, this.okeyDef, this.minOpenPairs)
@@ -418,9 +468,9 @@ class Okey101Game {
       return { ok: false, error: validation.reason };
     }
 
-    // Remove tiles from hand & push melds to table
     player.hand = player.hand.filter((t) => !seenIds.has(t.id));
     player.openedMode = validation.mode;
+    player.openedThisTurn = true;
     player.hasTakenDiscardThisTurn = false;
     player.takenDiscardTile = null;
     player.takenFromSeat = null;
@@ -434,8 +484,10 @@ class Okey101Game {
     }
 
     for (const m of validation.melds) {
+      const meldId = uuidv4();
+      player.turnAddedMeldIds.push(meldId);
       this.tableMelds.push({
-        id: uuidv4(),
+        id: meldId,
         ownerSeat: player.seat,
         ownerName: player.username,
         type: m.type,
@@ -448,12 +500,7 @@ class Okey101Game {
       validation.mode === 'doubles'
         ? `${validation.melds.length} çift ile ÇİFT açtı!`
         : `${validation.totalPoints} puan ile elini açtı!`;
-    const katlamaInfo = this.katlamali
-      ? validation.mode === 'doubles'
-        ? ` (Yeni çift barajı: ${this.minOpenPairs})`
-        : ` (Yeni açma barajı: ${this.minOpenPoints})`
-      : '';
-    this._emitSystemChat(`${player.username} ${openDesc}${katlamaInfo}`);
+    this._emitSystemChat(`${player.username} ${openDesc}`);
 
     if (player.hand.length === 0) {
       this._finishRoundByWin(player.seat, false);
@@ -470,7 +517,7 @@ class Okey101Game {
     const { player } = check;
 
     if (!player.openedMode) {
-      return { ok: false, error: 'Önce elinizi 101 puan veya 5 çift ile açmalısınız.' };
+      return { ok: false, error: 'Önce elinizi en az 51 puan veya 4 çift ile açmalısınız.' };
     }
 
     const handById = new Map(player.hand.map((t) => [t.id, t]));
@@ -501,8 +548,10 @@ class Okey101Game {
     }
 
     for (const m of validated) {
+      const meldId = uuidv4();
+      player.turnAddedMeldIds.push(meldId);
       this.tableMelds.push({
-        id: uuidv4(),
+        id: meldId,
         ownerSeat: player.seat,
         ownerName: player.username,
         type: m.type,
@@ -520,7 +569,7 @@ class Okey101Game {
     return { ok: true };
   }
 
-  layOffTiles(userId, meldId, tileIds) {
+  layOffTiles(userId, meldId, tileIds, silent = false) {
     const check = this._requireTurn(userId, 'play');
     if (check.error) return { ok: false, error: check.error };
     const { player } = check;
@@ -553,15 +602,86 @@ class Okey101Game {
       player.takenFromSeat = null;
     }
 
-    this._emitSystemChat(`${player.username} masadaki pere taş işledi.`);
+    // 51 Taydepti kuralı: Rakibin eline işlenen her taş × 10 rakibe ceza yazılır (Cik elinde bile 1x!).
+    // Kendi eline veya eşli oyunda eşinin eline işlersen ceza yok!
+    let penaltyAdded = 0;
+    if (!this._isSelfOrPartner(player.seat, meld.ownerSeat)) {
+      penaltyAdded = res.addedPoints * 10;
+      const targetOwner = this.players[meld.ownerSeat];
+      if (targetOwner && penaltyAdded > 0) {
+        targetOwner.layOffPenalties += penaltyAdded;
+        targetOwner.totalScore += penaltyAdded;
+        this.lastPenaltyEvent = {
+          id: uuidv4(),
+          targetSeat: targetOwner.seat,
+          targetName: targetOwner.username,
+          byName: player.username,
+          points: penaltyAdded,
+          timestamp: Date.now(),
+        };
+        this._emitSystemChat(
+          `${player.username}, ${targetOwner.username} eline taş işledi (+${penaltyAdded} ceza)!`
+        );
+      }
+    } else {
+      this._emitSystemChat(`${player.username} perine taş işledi.`);
+    }
 
     if (player.hand.length === 0) {
       this._finishRoundByWin(player.seat, false);
-      return { ok: true, wonRound: true };
+      return { ok: true, wonRound: true, penaltyAdded };
     }
 
-    this._notifyState();
-    return { ok: true };
+    if (!silent) this._notifyState();
+    return { ok: true, penaltyAdded };
+  }
+
+  autoLayOffAll(userId, silent = false) {
+    const check = this._requireTurn(userId, 'play');
+    if (check.error) return { ok: false, error: check.error };
+    const { player } = check;
+
+    if (!player.openedMode) {
+      return { ok: false, error: 'Otomatik işleme için önce elinizi açmalısınız.' };
+    }
+
+    let laidOffCount = 0;
+    let totalPenaltyInflicted = 0;
+    let progress = true;
+
+    while (progress && player.hand.length > 1) {
+      progress = false;
+      // Sort table melds: opponents first if we want, or own/partner first?
+      // Prefer laying off onto opponent melds to inflict penalty, or any valid meld!
+      const orderedMelds = [...this.tableMelds].sort((a, b) => {
+        const aOpp = this._isSelfOrPartner(player.seat, a.ownerSeat) ? 1 : 0;
+        const bOpp = this._isSelfOrPartner(player.seat, b.ownerSeat) ? 1 : 0;
+        return aOpp - bOpp;
+      });
+
+      for (const tile of [...player.hand]) {
+        if (player.hand.length <= 1) break;
+        if (isRealOkey(tile, this.okeyDef)) continue;
+        for (const meld of orderedMelds) {
+          if (meld.type === 'pair') continue;
+          const res = this.layOffTiles(player.userId, meld.id, [tile.id], true);
+          if (res.ok) {
+            laidOffCount++;
+            totalPenaltyInflicted += res.penaltyAdded || 0;
+            progress = true;
+            break;
+          }
+        }
+        if (progress) break;
+      }
+    }
+
+    if (laidOffCount === 0) {
+      return { ok: false, error: 'Masaya otomatik işlenecek uygun taş bulunamadı.' };
+    }
+
+    if (!silent) this._notifyState();
+    return { ok: true, laidOffCount, totalPenaltyInflicted };
   }
 
   swapOkeyFromMeld(userId, meldId, tileId) {
@@ -617,7 +737,7 @@ class Okey101Game {
     if (player.hasTakenDiscardThisTurn && player.takenDiscardTile) {
       return {
         ok: false,
-        error: 'Yandan aldığınız taşı kullanmadan taş atamazsınız. Elinizi açın veya taşı geri bırakın.',
+        error: 'Yandan aldığınız taşı kullanmadan taş atamazsınız. Elinizi açın veya Geri Bırak deyin.',
       };
     }
 
@@ -629,15 +749,10 @@ class Okey101Game {
 
     const finishedWithOkey = player.hand.length === 0 && isRealOkey(tile, this.okeyDef);
 
-    // Check penalties if NOT finishing the round
-    if (player.hand.length > 0) {
-      if (isRealOkey(tile, this.okeyDef)) {
-        player.penalties += 101;
-        this._emitSystemChat(`CEZA! ${player.username} Okey taşını attı (+101 ceza).`);
-      } else if (canTileLayOffToAnyMeld(tile, this.tableMelds, this.okeyDef)) {
-        player.penalties += 101;
-        this._emitSystemChat(`CEZA! ${player.username} işlek taş (${this._tileLabel(tile)}) attı (+101 ceza).`);
-      }
+    if (player.hand.length > 0 && isRealOkey(tile, this.okeyDef)) {
+      player.extraPenalties += 100;
+      player.totalScore += 100;
+      this._emitSystemChat(`CEZA! ${player.username} Okey taşını attı (+100 ceza).`);
     }
 
     if (player.hand.length === 0) {
@@ -645,7 +760,9 @@ class Okey101Game {
       return { ok: true, wonRound: true };
     }
 
-    // Advance turn
+    // Clear turn undo state & advance turn
+    player.openedThisTurn = false;
+    player.turnAddedMeldIds = [];
     this.currentTurn = (this.currentTurn + 1) % 4;
     this.turnPhase = 'draw';
     this._scheduleTurn();
@@ -657,29 +774,33 @@ class Okey101Game {
     if (this.turnTimer) clearTimeout(this.turnTimer);
     if (this.botTimer) clearTimeout(this.botTimer);
 
+    const mult = this.isCikRound ? 2 : 1;
     const winner = this.players[winnerSeat];
+    const partnerSeat = this.gameType === 'esli' ? (winnerSeat + 2) % 4 : -1;
+
     const roundScores = this.players.map((p) => {
+      let handScore = 0;
       if (p.seat === winnerSeat) {
-        const bonus = finishedWithOkey ? -101 : 0;
-        p.totalScore += bonus;
-        return {
-          seat: p.seat,
-          userId: p.userId,
-          username: p.username,
-          roundPenalty: bonus,
-          totalScore: p.totalScore,
-          openedMode: p.openedMode,
-          remainingCount: 0,
-        };
+        handScore = -500 * mult;
+      } else if (p.seat === partnerSeat) {
+        // Eşli oyunda bitenin eşine ceza yazılmaz
+        handScore = 0;
+      } else {
+        handScore = calculateHandPenalty(p.hand, p.openedMode, this.okeyDef) * mult;
       }
-      const penalty = calculateHandPenalty(p.hand, p.openedMode, this.okeyDef, p.penalties);
-      const finalPenalty = finishedWithOkey ? penalty * 2 : penalty;
-      p.totalScore += finalPenalty;
+
+      p.totalScore += handScore;
+      const totalRoundDelta = handScore + p.layOffPenalties + p.extraPenalties;
+
       return {
         seat: p.seat,
         userId: p.userId,
         username: p.username,
-        roundPenalty: finalPenalty,
+        avatar: p.avatar,
+        isPartnerOfWinner: p.seat === partnerSeat,
+        layOffPenalty: p.layOffPenalties,
+        handScore,
+        roundPenalty: totalRoundDelta,
         totalScore: p.totalScore,
         openedMode: p.openedMode,
         remainingCount: p.hand.length,
@@ -693,14 +814,19 @@ class Okey101Game {
     if (this.turnTimer) clearTimeout(this.turnTimer);
     if (this.botTimer) clearTimeout(this.botTimer);
 
+    const mult = this.isCikRound ? 2 : 1;
     const roundScores = this.players.map((p) => {
-      const penalty = calculateHandPenalty(p.hand, p.openedMode, this.okeyDef, p.penalties);
-      p.totalScore += penalty;
+      const handScore = calculateHandPenalty(p.hand, p.openedMode, this.okeyDef) * mult;
+      p.totalScore += handScore;
       return {
         seat: p.seat,
         userId: p.userId,
         username: p.username,
-        roundPenalty: penalty,
+        avatar: p.avatar,
+        isPartnerOfWinner: false,
+        layOffPenalty: p.layOffPenalties,
+        handScore,
+        roundPenalty: handScore + p.layOffPenalties + p.extraPenalties,
         totalScore: p.totalScore,
         openedMode: p.openedMode,
         remainingCount: p.hand.length,
@@ -718,25 +844,48 @@ class Okey101Game {
     this.turnDeadline = null;
 
     let matchWinner = null;
-    if (isMatchOver) {
+    let winningSeats = [];
+    let teamScores = null;
+
+    if (this.gameType === 'esli') {
+      const teamA = this.players[0].totalScore + this.players[2].totalScore;
+      const teamB = this.players[1].totalScore + this.players[3].totalScore;
+      teamScores = { teamA, teamB };
+      if (isMatchOver) {
+        winningSeats = teamA <= teamB ? [0, 2] : [1, 3];
+        const primary = this.players[winningSeats[0]];
+        matchWinner = {
+          seat: primary.seat,
+          userId: primary.userId,
+          username: `${this.players[winningSeats[0]].username} & ${this.players[winningSeats[1]].username}`,
+          totalScore: Math.min(teamA, teamB),
+          winningSeats,
+        };
+      }
+    } else if (isMatchOver) {
       const sortedByTotal = [...this.players].sort((a, b) => a.totalScore - b.totalScore);
+      winningSeats = [sortedByTotal[0].seat];
       matchWinner = {
         seat: sortedByTotal[0].seat,
         userId: sortedByTotal[0].userId,
         username: sortedByTotal[0].username,
         totalScore: sortedByTotal[0].totalScore,
+        winningSeats,
       };
     }
 
     this.lastRoundSummary = {
       round: this.currentRound,
       roundsTotal: this.roundsTotal,
+      isCikRound: this.isCikRound,
+      gameType: this.gameType,
       finishReason,
       roundWinner: {
         seat: roundWinner.seat,
         userId: roundWinner.userId,
         username: roundWinner.username,
       },
+      teamScores,
       matchWinner,
       scores: roundScores,
     };
@@ -756,7 +905,7 @@ class Okey101Game {
         if (!this.destroyed && this.turnPhase === 'round_over') {
           this.startNewRound();
         }
-      }, 6000);
+      }, 6500);
     }
   }
 
@@ -768,6 +917,9 @@ class Okey101Game {
       roomId: this.roomId,
       currentRound: this.currentRound,
       roundsTotal: this.roundsTotal,
+      isCikRound: this.isCikRound,
+      gameType: this.gameType,
+      yardimli: this.yardimli,
       katlamali: this.katlamali,
       minOpenPoints: this.minOpenPoints,
       minOpenPairs: this.minOpenPairs,
@@ -781,16 +933,22 @@ class Okey101Game {
       myHand: viewer ? viewer.hand : [],
       myHasTakenDiscard: viewer ? viewer.hasTakenDiscardThisTurn : false,
       myTakenDiscardTileId: viewer && viewer.takenDiscardTile ? viewer.takenDiscardTile.id : null,
+      myCanUndoTurn: viewer
+        ? Boolean(viewer.hasTakenDiscardThisTurn || (viewer.turnAddedMeldIds && viewer.turnAddedMeldIds.length > 0))
+        : false,
+      lastPenaltyEvent: this.lastPenaltyEvent,
       players: this.players.map((p) => ({
         seat: p.seat,
         userId: p.userId,
         username: p.username,
         avatar: p.avatar,
+        frame: p.frame,
         level: p.level || 1,
+        balance: p.balance ?? 10000,
         isBot: p.isBot,
         tileCount: p.userId === userId ? p.hand.length : null,
         openedMode: p.openedMode,
-        penalties: p.penalties,
+        penalties: p.layOffPenalties + p.extraPenalties,
         totalScore: p.totalScore,
         lastDiscard: this.discards[p.seat].length > 0 ? this.discards[p.seat][this.discards[p.seat].length - 1] : null,
         discardCount: this.discards[p.seat].length,
