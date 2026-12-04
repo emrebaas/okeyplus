@@ -91,6 +91,14 @@ test('4-player end-to-end 51 Taydepti registration, room join, 15-tile deal, cha
       tileId: latestStateP1.myHand[0].id,
     });
     assert.equal(discardRes.ok, true);
+
+    // Mid-game leave deducts total table pot (4 * 1000 = 4000) and replaces seat with bot
+    const leaveRes = await emitAck(sockets[0], 'room:leave', { roomId: 'room-baslangic-1000' });
+    assert.equal(leaveRes.ok, true);
+    assert.equal(leaveRes.user.balance, 5000);
+    const activeRoom = roomManager.rooms.get('room-baslangic-1000');
+    assert.equal(activeRoom.seats[0].isBot, true);
+    assert.equal(activeRoom.status, 'playing');
   } finally {
     for (const s of sockets) s.disconnect();
     const room = roomManager.rooms.get('room-baslangic-1000');

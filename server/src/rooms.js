@@ -405,7 +405,68 @@ class RoomManager {
       return updatedUser;
     }
 
-    throw new Error('Oyun devam ederken masadan çıkamazsınız.');
+    // Oyun devam ederken ayrılma: masadaki toplam havuz (pot) kadar ceza kesilir
+    const penaltyTarget = Math.max(0, room.pot || 0);
+    let deducted = 0;
+    if (!seatObj.isBot) {
+      const res = db.deductBalanceUpTo(
+        userId,
+        penaltyTarget,
+        'leave_penalty',
+        `${room.name} oyun içi ayrılma cezası`
+      );
+      updatedUser = res.user;
+      deducted = res.deducted;
+    }
+
+    this.userRoomMap.delete(userId);
+    this._leaveUserSocketsFromRoom(userId, room.id);
+
+    const remainingHumans = room.seats.filter((s, idx) => idx !== seatIdx && s && !s.isBot);
+    if (remainingHumans.length === 0) {
+      if (room.game) {
+        room.game.destroy();
+        room.game = null;
+      }
+      if (room.permanent) {
+        room.status = 'waiting';
+        room.pot = 0;
+        room.seats = [null, null, null, null];
+        room.hostUserId = null;
+        room.chatHistory = [];
+        this.emitRoomSnapshot(room);
+      } else {
+        this.rooms.delete(room.id);
+      }
+      this.broadcastRoomList();
+      return updatedUser;
+    }
+
+    room.seats[seatIdx] = {
+      ...seatObj,
+      userId: `bot-${room.id}-${seatIdx}`,
+      username: seatObj.username.includes('(Bot)') ? seatObj.username : `${seatObj.username} (Bot)`,
+      isBot: true,
+      connected: true,
+      micEnabled: false,
+      speaking: false,
+    };
+    if (room.hostUserId === userId) {
+      room.hostUserId = remainingHumans[0].userId;
+    }
+    if (room.game) {
+      room.game.replacePlayerWithBot(userId);
+    }
+    this._pushSystemChat(
+      room,
+      `${seatObj.username} oyundan ayrıldı (-${deducted} Çip ceza). Yerine bot devam ediyor.`
+    );
+    this.emitRoomSnapshot(room);
+    if (room.game) {
+      this.emitGameStateToRoom(room);
+    }
+    this.broadcastRoomList();
+    return updatedUser;
   }
 
   _startGame(room) {

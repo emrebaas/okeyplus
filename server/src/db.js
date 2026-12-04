@@ -273,6 +273,31 @@ function deductBalance(userId, amount, type, description) {
   return findUserById(userId);
 }
 
+function deductBalanceUpTo(userId, maxAmount, type, description) {
+  const target = Math.max(0, Math.floor(Number(maxAmount) || 0));
+  if (target <= 0) return { user: findUserById(userId), deducted: 0 };
+  const now = Date.now();
+  let actual = 0;
+  db.exec('BEGIN');
+  try {
+    const user = db.prepare('SELECT balance FROM users WHERE id = ?').get(userId);
+    if (!user) throw new Error('Kullanıcı bulunamadı.');
+    actual = Math.min(user.balance, target);
+    if (actual > 0) {
+      db.prepare('UPDATE users SET balance = balance - ? WHERE id = ?').run(actual, userId);
+      db.prepare(`
+        INSERT INTO transactions (id, user_id, amount, type, description, created_at)
+        VALUES (?, ?, ?, ?, ?, ?)
+      `).run(uuidv4(), userId, -actual, type, description, now);
+    }
+    db.exec('COMMIT');
+  } catch (err) {
+    db.exec('ROLLBACK');
+    throw err;
+  }
+  return { user: findUserById(userId), deducted: actual };
+}
+
 function creditBalance(userId, amount, type, description) {
   if (amount <= 0) return findUserById(userId);
   const now = Date.now();
@@ -626,6 +651,7 @@ module.exports = {
   findUserById,
   updateUserAvatar,
   deductBalance,
+  deductBalanceUpTo,
   creditBalance,
   transferCoins,
   recordMatchResult,

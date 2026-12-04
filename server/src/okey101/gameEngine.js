@@ -79,12 +79,52 @@ class Okey101Game {
     if (this.botTimer) clearTimeout(this.botTimer);
   }
 
+  replacePlayerWithBot(userId) {
+    const player = this.players.find((p) => p.userId === userId);
+    if (!player) return null;
+    player.isBot = true;
+    player.userId = `bot-${this.roomId}-${player.seat}`;
+    if (!player.username.includes('(Bot)')) {
+      player.username = `${player.username} (Bot)`;
+    }
+    if (!this.destroyed && this.currentTurn === player.seat && this.turnPhase !== 'round_over' && this.turnPhase !== 'match_over') {
+      if (this.botTimer) clearTimeout(this.botTimer);
+      const activeSeat = player.seat;
+      this.botTimer = setTimeout(() => {
+        if (this.destroyed || this.currentTurn !== activeSeat) return;
+        this._runBotTurn(activeSeat);
+      }, 950);
+    }
+    if (this.onStateChange) this.onStateChange();
+    return player;
+  }
+
   _isSelfOrPartner(seatA, seatB) {
     if (seatA === seatB) return true;
     if (this.gameType === 'esli') {
       return (seatA + 2) % 4 === seatB;
     }
     return false;
+  }
+
+  _recordExtraPenalty(player, amount, reason) {
+    player.extraPenalties += amount;
+    player.totalScore += amount;
+    this.lastPenaltyEvent = {
+      id: uuidv4(),
+      targetSeat: player.seat,
+      targetName: player.username,
+      byName: 'Sistem',
+      points: amount,
+      reason,
+      timestamp: Date.now(),
+    };
+    this._emitSystemChat(`CEZA! ${player.username}: ${reason} (+${amount} ceza).`);
+  }
+
+  _isTileLayableAnywhere(tile) {
+    if (!this.tableMelds || this.tableMelds.length === 0) return false;
+    return this.tableMelds.some((meld) => validateLayOff(meld, [tile], this.okeyDef).valid);
   }
 
   startNewRound() {
@@ -235,6 +275,9 @@ class Okey101Game {
           const aOkey = isRealOkey(a, this.okeyDef) ? 1 : 0;
           const bOkey = isRealOkey(b, this.okeyDef) ? 1 : 0;
           if (aOkey !== bOkey) return aOkey - bOkey;
+          const aLayable = this._isTileLayableAnywhere(a) ? 1 : 0;
+          const bLayable = this._isTileLayableAnywhere(b) ? 1 : 0;
+          if (aLayable !== bLayable) return aLayable - bLayable;
           return b.number - a.number;
         });
         this.discardTile(player.userId, sorted[0].id);
@@ -409,6 +452,8 @@ class Okey101Game {
         player.takenFromSeat = null;
         this.turnPhase = 'draw';
         changed = true;
+        // Yandan taş alıp açamayan oyuncuya +101 ceza puanı yazılır
+        this._recordExtraPenalty(player, 101, 'yandan taş alıp el açamadı');
       }
     }
 
@@ -452,9 +497,12 @@ class Okey101Game {
 
     if (player.hasTakenDiscardThisTurn && player.takenDiscardTile) {
       if (!seenIds.has(player.takenDiscardTile.id)) {
+        this._recordExtraPenalty(player, 101, 'yandan aldığı taşı açılışta kullanmadı (hatalı açma girişimi)');
+        this._notifyState();
         return {
           ok: false,
-          error: `Yandan aldığınız (${this._tileLabel(player.takenDiscardTile)}) taşını açtığınız perlerde kullanmalısınız.`,
+          error: `Yandan aldığınız (${this._tileLabel(player.takenDiscardTile)}) taşını açtığınız perlerde kullanmalısınız. (+101 ceza puanı, taşlar elinize döndü.)`,
+          penaltyAdded: 101,
         };
       }
     }
@@ -465,7 +513,13 @@ class Okey101Game {
         : validateOpenNormal(tileGroups, this.okeyDef, this.minOpenPoints);
 
     if (!validation.valid) {
-      return { ok: false, error: validation.reason };
+      this._recordExtraPenalty(player, 101, 'hatalı/baraj altı açma girişimi');
+      this._notifyState();
+      return {
+        ok: false,
+        error: `${validation.reason} (+101 ceza puanı, taşlar elinize döndü.)`,
+        penaltyAdded: 101,
+      };
     }
 
     player.hand = player.hand.filter((t) => !seenIds.has(t.id));
@@ -749,10 +803,12 @@ class Okey101Game {
 
     const finishedWithOkey = player.hand.length === 0 && isRealOkey(tile, this.okeyDef);
 
-    if (player.hand.length > 0 && isRealOkey(tile, this.okeyDef)) {
-      player.extraPenalties += 100;
-      player.totalScore += 100;
-      this._emitSystemChat(`CEZA! ${player.username} Okey taşını attı (+100 ceza).`);
+    if (player.hand.length > 0) {
+      if (isRealOkey(tile, this.okeyDef)) {
+        this._recordExtraPenalty(player, 101, 'Okey taşını yere attı');
+      } else if (this._isTileLayableAnywhere(tile)) {
+        this._recordExtraPenalty(player, 101, `işlek taş (${this._tileLabel(tile)}) attı`);
+      }
     }
 
     if (player.hand.length === 0) {
@@ -778,6 +834,17 @@ class Okey101Game {
     const winner = this.players[winnerSeat];
     const partnerSeat = this.gameType === 'esli' ? (winnerSeat + 2) % 4 : -1;
 
+    // Kafa atma: masada başka kimse el açmadan, bitiren kişi aynı turda tüm taşlarını tek seferde açıp bitirirse
+    const anyOtherOpened = this.players.some((p) => p.seat !== winnerSeat && p.openedMode !== null);
+    const isKafaAtma = !anyOtherOpened && winner.openedThisTurn === true;
+    const kafaUnopenedMult = isKafaAtma ? (this.isCikRound ? 4 : 2) : mult;
+
+    if (isKafaAtma) {
+      this._emitSystemChat(
+        `⚡ KAFA ATTI! ${winner.username} masada kimse açmadan bitirdi — açamayanlara ${this.isCikRound ? '4× (2000)' : '2× (1000)'} ceza!`
+      );
+    }
+
     const roundScores = this.players.map((p) => {
       let handScore = 0;
       if (p.seat === winnerSeat) {
@@ -785,6 +852,8 @@ class Okey101Game {
       } else if (p.seat === partnerSeat) {
         // Eşli oyunda bitenin eşine ceza yazılmaz
         handScore = 0;
+      } else if (!p.openedMode) {
+        handScore = calculateHandPenalty(p.hand, p.openedMode, this.okeyDef) * kafaUnopenedMult;
       } else {
         handScore = calculateHandPenalty(p.hand, p.openedMode, this.okeyDef) * mult;
       }
@@ -799,6 +868,7 @@ class Okey101Game {
         avatar: p.avatar,
         isPartnerOfWinner: p.seat === partnerSeat,
         layOffPenalty: p.layOffPenalties,
+        extraPenalty: p.extraPenalties,
         handScore,
         roundPenalty: totalRoundDelta,
         totalScore: p.totalScore,
@@ -807,7 +877,7 @@ class Okey101Game {
       };
     });
 
-    this._finalizeRound(winner, roundScores, finishedWithOkey ? 'okey_finish' : 'normal_finish');
+    this._finalizeRound(winner, roundScores, finishedWithOkey ? 'okey_finish' : 'normal_finish', isKafaAtma);
   }
 
   _finishRoundByDeckEmpty() {
@@ -825,6 +895,7 @@ class Okey101Game {
         avatar: p.avatar,
         isPartnerOfWinner: false,
         layOffPenalty: p.layOffPenalties,
+        extraPenalty: p.extraPenalties,
         handScore,
         roundPenalty: handScore + p.layOffPenalties + p.extraPenalties,
         totalScore: p.totalScore,
@@ -835,10 +906,10 @@ class Okey101Game {
 
     const lowest = [...roundScores].sort((a, b) => a.roundPenalty - b.roundPenalty)[0];
     const winner = this.players[lowest.seat];
-    this._finalizeRound(winner, roundScores, 'deck_empty');
+    this._finalizeRound(winner, roundScores, 'deck_empty', false);
   }
 
-  _finalizeRound(roundWinner, roundScores, finishReason) {
+  _finalizeRound(roundWinner, roundScores, finishReason, isKafaAtma = false) {
     const isMatchOver = this.currentRound >= this.roundsTotal;
     this.turnPhase = isMatchOver ? 'match_over' : 'round_over';
     this.turnDeadline = null;
@@ -878,6 +949,7 @@ class Okey101Game {
       round: this.currentRound,
       roundsTotal: this.roundsTotal,
       isCikRound: this.isCikRound,
+      isKafaAtma,
       gameType: this.gameType,
       finishReason,
       roundWinner: {

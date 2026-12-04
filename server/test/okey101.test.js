@@ -206,3 +206,107 @@ test('Shop, 7-day Daily Rewards, Friends, Direct Messages, and Level Rewards wor
 test('Unopened hand penalty is 500 in normal 51 Taydepti', () => {
   assert.equal(calculateHandPenalty([tile('red', 5)], null, { color: 'red', number: 1 }), 500);
 });
+
+test('Kafa Atma applies 2x (1000) in normal round and 4x (2000) in Cik round', () => {
+  const players = [
+    { userId: 'k0', username: 'P0', isBot: false },
+    { userId: 'k1', username: 'P1', isBot: false },
+    { userId: 'k2', username: 'P2', isBot: false },
+    { userId: 'k3', username: 'P3', isBot: false },
+  ];
+
+  // Normal round Kafa Atma
+  const gNormal = new Okey101Game({ roomId: 'kafa-norm', players, roundsTotal: 1, gameType: 'tek' });
+  try {
+    gNormal.players[0].hand = [
+      tile('red', 10, 'r10'), tile('red', 11, 'r11'), tile('red', 12, 'r12'),
+      tile('blue', 8, 'b8'), tile('blue', 9, 'b9'), tile('blue', 10, 'b10'),
+      tile('black', 2, 'fin'),
+    ];
+    const openRes = gNormal.openHand('k0', 'normal', [
+      ['r10', 'r11', 'r12'], // 33
+      ['b8', 'b9', 'b10'],   // 27 -> 60 >= 51
+    ]);
+    assert.equal(openRes.ok, true);
+    const finRes = gNormal.discardTile('k0', 'fin');
+    assert.equal(finRes.wonRound, true);
+    assert.equal(gNormal.lastRoundSummary.isKafaAtma, true);
+    assert.equal(gNormal.lastRoundSummary.scores[0].handScore, -500);
+    assert.equal(gNormal.lastRoundSummary.scores[1].handScore, 1000);
+    assert.equal(gNormal.lastRoundSummary.scores[2].handScore, 1000);
+  } finally {
+    gNormal.destroy();
+  }
+
+  // Cik round (roundsTotal = 5, round 1) Kafa Atma -> 4x standard (2000)
+  const gCik = new Okey101Game({ roomId: 'kafa-cik', players, roundsTotal: 5, gameType: 'tek' });
+  try {
+    assert.equal(gCik.isCikRound, true);
+    gCik.players[0].hand = [
+      tile('red', 10, 'r10'), tile('red', 11, 'r11'), tile('red', 12, 'r12'),
+      tile('yellow', 8, 'y8'), tile('yellow', 9, 'y9'), tile('yellow', 10, 'y10'),
+      tile('black', 2, 'fin'),
+    ];
+    assert.equal(gCik.openHand('k0', 'normal', [['r10', 'r11', 'r12'], ['y8', 'y9', 'y10']]).ok, true);
+    assert.equal(gCik.discardTile('k0', 'fin').wonRound, true);
+    assert.equal(gCik.lastRoundSummary.isKafaAtma, true);
+    assert.equal(gCik.lastRoundSummary.scores[0].handScore, -1000);
+    assert.equal(gCik.lastRoundSummary.scores[1].handScore, 2000);
+  } finally {
+    gCik.destroy();
+  }
+});
+
+test('Penalties +101 apply for Hatalı Açma, Yandan Alıp Açamama, İşlek Taş Atma, and Okey Atma', () => {
+  const players = [
+    { userId: 'p0', username: 'P0', isBot: false },
+    { userId: 'p1', username: 'P1', isBot: false },
+    { userId: 'p2', username: 'P2', isBot: false },
+    { userId: 'p3', username: 'P3', isBot: false },
+  ];
+  const g = new Okey101Game({ roomId: 'pen-test', players, roundsTotal: 1, gameType: 'tek' });
+  try {
+    g.okeyDef = { color: 'red', number: 7, isCikMode: false };
+    g.players[0].hand = [
+      tile('blue', 10, 'b10'), tile('blue', 11, 'b11'), tile('blue', 12, 'b12'), // 33 < 51
+      tile('black', 1, 'k1'), tile('red', 7, 'okey_r7'), tile('black', 5, 'k5'),
+    ];
+
+    // 1) Baraj altı açma -> +101 ceza ve taşlar elde kalır
+    const failOpen = g.openHand('p0', 'normal', [['b10', 'b11', 'b12']]);
+    assert.equal(failOpen.ok, false);
+    assert.equal(failOpen.penaltyAdded, 101);
+    assert.equal(g.players[0].extraPenalties, 101);
+    assert.equal(g.players[0].hand.length, 6);
+
+    // 2) Yandan alıp açamama -> geri bırakınca +101 ceza
+    g.players[0].hand.push(tile('yellow', 8, 'y8'), tile('yellow', 9, 'y9'), tile('yellow', 10, 'y10')); // +27 = 60 >= 51
+    assert.equal(g.openHand('p0', 'normal', [['b10', 'b11', 'b12'], ['y8', 'y9', 'y10']]).ok, true);
+    // p0 discards k5 (not layable) -> turn advances to p1
+    assert.equal(g.discardTile('p0', 'k5').ok, true);
+    assert.equal(g.currentTurn, 1);
+
+    // p1 takes k5 from p0, cannot open, returns discard -> +101 penalty
+    assert.equal(g.takeDiscard('p1').ok, true);
+    const undoRes = g.undoTurnActions('p1');
+    assert.equal(undoRes.ok, true);
+    assert.equal(g.players[1].extraPenalties, 101);
+    assert.equal(g.turnPhase, 'draw');
+
+    // 3) p1 draws from deck and discards İşlek Taş (blue 13, layable on b10-b12) -> +101 ceza!
+    assert.equal(g.drawFromDeck('p1').ok, true);
+    const b13 = tile('blue', 13, 'b13_islek');
+    g.players[1].hand.push(b13);
+    assert.equal(g.discardTile('p1', 'b13_islek').ok, true);
+    assert.equal(g.players[1].extraPenalties, 202);
+
+    // 4) p2 discards Okey while still having tiles -> +101 ceza!
+    assert.equal(g.drawFromDeck('p2').ok, true);
+    const okey2 = tile('red', 7, 'okey_p2');
+    g.players[2].hand.push(okey2);
+    assert.equal(g.discardTile('p2', 'okey_p2').ok, true);
+    assert.equal(g.players[2].extraPenalties, 101);
+  } finally {
+    g.destroy();
+  }
+});
