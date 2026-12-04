@@ -4,6 +4,8 @@ const { DatabaseSync } = require('node:sqlite');
 const { v4: uuidv4 } = require('uuid');
 
 const STARTING_BALANCE = 10000;
+const ADMIN_EMAIL = 'emrebas64@gmail.com';
+const ADMIN_STARTING_BALANCE = 1000000;
 const AVATAR_PRESET_COUNT = 12;
 const DAILY_REWARD_SCHEDULE = [500, 1000, 2000, 4000, 8000, 16000, 32000];
 
@@ -15,6 +17,11 @@ const SHOP_ITEMS = [
   { id: 'rack:emerald_pearl', category: 'rack', key: 'emerald_pearl', name: 'Zümrüt Sedef', price: 6500 },
   { id: 'rack:gold_leaf', category: 'rack', key: 'gold_leaf', name: 'Altın Varak', price: 12000 },
   { id: 'rack:galaxy', category: 'rack', key: 'galaxy', name: 'Galaksi', price: 15000 },
+  // Animasyon Işık Efektli Istakalar
+  { id: 'rack:cyber_shimmer', category: 'rack', key: 'cyber_shimmer', name: 'Siber Işık (Animasyonlu)', price: 25000 },
+  { id: 'rack:solar_flare', category: 'rack', key: 'solar_flare', name: 'Altın Alev (Animasyonlu)', price: 35000 },
+  { id: 'rack:emerald_aurora', category: 'rack', key: 'emerald_aurora', name: 'Zümrüt Aurora (Animasyonlu)', price: 45000 },
+  { id: 'rack:diamond_spark', category: 'rack', key: 'diamond_spark', name: 'Elmas Kristal (Animasyonlu)', price: 60000 },
   // Avatar Frames
   { id: 'frame:classic', category: 'frame', key: 'classic', name: 'Klasik Çerçeve', price: 0 },
   { id: 'frame:sea_breeze', category: 'frame', key: 'sea_breeze', name: 'Deniz Esintisi', price: 2500 },
@@ -192,6 +199,31 @@ function sanitizeUser(row) {
   };
 }
 
+function ensureAdminBalanceIfNeeded() {
+  const row = db.prepare('SELECT id, balance FROM users WHERE LOWER(email) = ?').get(ADMIN_EMAIL);
+  if (!row) return;
+  const alreadySeeded = db.prepare("SELECT 1 FROM transactions WHERE user_id = ? AND type = 'admin_bonus'").get(row.id);
+  if (alreadySeeded) return;
+  if (row.balance < ADMIN_STARTING_BALANCE) {
+    const diff = ADMIN_STARTING_BALANCE - row.balance;
+    const now = Date.now();
+    db.exec('BEGIN');
+    try {
+      db.prepare('UPDATE users SET balance = ? WHERE id = ?').run(ADMIN_STARTING_BALANCE, row.id);
+      db.prepare(`
+        INSERT INTO transactions (id, user_id, amount, type, description, created_at)
+        VALUES (?, ?, ?, ?, ?, ?)
+      `).run(uuidv4(), row.id, diff, 'admin_bonus', 'Admin başlangıç bakiyesi (1.000.000 Çip)', now);
+      db.exec('COMMIT');
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+}
+
+ensureAdminBalanceIfNeeded();
+
 function createUser({ email, username, passwordHash, avatar = null }) {
   const id = uuidv4();
   const now = Date.now();
@@ -199,18 +231,26 @@ function createUser({ email, username, passwordHash, avatar = null }) {
   const cleanUsername = username.trim();
   const chosenAvatar = avatar || randomPresetAvatar();
   const friendCode = generateFriendCode();
+  const startBalance = normalizedEmail === ADMIN_EMAIL ? ADMIN_STARTING_BALANCE : STARTING_BALANCE;
 
   db.exec('BEGIN');
   try {
     db.prepare(`
       INSERT INTO users (id, email, username, password_hash, avatar, friend_code, balance, created_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-    `).run(id, normalizedEmail, cleanUsername, passwordHash, chosenAvatar, friendCode, STARTING_BALANCE, now);
+    `).run(id, normalizedEmail, cleanUsername, passwordHash, chosenAvatar, friendCode, startBalance, now);
 
     db.prepare(`
       INSERT INTO transactions (id, user_id, amount, type, description, created_at)
       VALUES (?, ?, ?, ?, ?, ?)
-    `).run(uuidv4(), id, STARTING_BALANCE, 'signup_bonus', 'Hoş geldin başlangıç bakiyesi', now);
+    `).run(
+      uuidv4(),
+      id,
+      startBalance,
+      normalizedEmail === ADMIN_EMAIL ? 'admin_bonus' : 'signup_bonus',
+      normalizedEmail === ADMIN_EMAIL ? 'Admin başlangıç bakiyesi (1.000.000 Çip)' : 'Hoş geldin başlangıç bakiyesi',
+      now
+    );
 
     db.exec('COMMIT');
   } catch (err) {
@@ -222,11 +262,13 @@ function createUser({ email, username, passwordHash, avatar = null }) {
 }
 
 function findUserByEmail(email) {
+  ensureAdminBalanceIfNeeded();
   const row = db.prepare('SELECT * FROM users WHERE email = ?').get(email.trim().toLowerCase());
   return row || null;
 }
 
 function findUserByEmailOrUsername(identifier) {
+  ensureAdminBalanceIfNeeded();
   const clean = String(identifier || '').trim();
   if (!clean) return null;
   const byCode = db.prepare('SELECT * FROM users WHERE UPPER(friend_code) = UPPER(?)').get(clean);

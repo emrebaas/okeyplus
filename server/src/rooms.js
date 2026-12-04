@@ -14,7 +14,7 @@ const KIRAATHANE_TREATS = [
   { id: 'bear', name: 'Pelüş Ayı', emoji: '🧸', price: 500, category: 'Hediyeler' },
 ];
 
-const EXPRESSIONS = ['😂', '👏', '🔥', '😎', '❤️', '😭', '🤔', '👑'];
+const EXPRESSIONS = ['😂', '🤣', '👏', '🔥', '😎', '❤️', '😭', '🤔', '👑', '🥊', '🥁', '🎺', '☕', '🎉'];
 
 class RoomManager {
   constructor(io) {
@@ -575,7 +575,7 @@ class RoomManager {
     this.io.to(room.id).emit('chat:message', msg);
   }
 
-  sendExpression(userId, emoji) {
+  sendExpression(userId, emoji, soundKey = null, label = null) {
     const room = this.getRoomForUser(userId);
     if (!room) throw new Error('Bir masada değilsiniz.');
     const seat = room.seats.find((s) => s && s.userId === userId);
@@ -587,6 +587,8 @@ class RoomManager {
       username: seat.username,
       seat: seat.seat,
       emoji: clean,
+      soundKey: soundKey ? String(soundKey).slice(0, 40) : null,
+      label: label ? String(label).slice(0, 60) : null,
       timestamp: Date.now(),
     });
   }
@@ -686,6 +688,7 @@ class RoomManager {
       id: uuidv4(),
       senderId: fromUserId,
       senderName: senderSeat.username,
+      senderSeat: senderSeat.seat,
       targetUserId,
       targetName: targetSeat.username,
       targetSeat: targetSeat.seat,

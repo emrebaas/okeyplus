@@ -201,6 +201,13 @@ test('Shop, 7-day Daily Rewards, Friends, Direct Messages, and Level Rewards wor
   const dms = db.getDirectMessages(u2.id, u1.id);
   assert.equal(dms.length, 1);
   assert.equal(dms[0].text, 'Selam masaya gel!');
+
+  // Admin emrebas64@gmail.com starts with 1,000,000 Çip and can buy animated Istaka
+  const admin = db.createUser({ email: 'emrebas64@gmail.com', username: 'AdminEmre', passwordHash: 'h' });
+  assert.equal(admin.balance, 1000000);
+  const animRack = db.buyShopItem(admin.id, 'rack:cyber_shimmer');
+  assert.equal(animRack.balance, 975000);
+  assert.equal(animRack.equippedRack, 'cyber_shimmer');
 });
 
 test('Unopened hand penalty is 500 in normal 51 Taydepti', () => {

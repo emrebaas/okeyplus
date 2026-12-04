@@ -239,9 +239,9 @@ io.on('connection', (socket) => {
     }
   });
 
-  socket.on('room:expression', ({ emoji } = {}, ack) => {
+  socket.on('room:expression', ({ emoji, soundKey, label } = {}, ack) => {
     try {
-      roomManager.sendExpression(userId, emoji);
+      roomManager.sendExpression(userId, emoji, soundKey, label);
       if (typeof ack === 'function') ack({ ok: true });
     } catch (err) {
       if (typeof ack === 'function') ack({ ok: false, error: err.message });
